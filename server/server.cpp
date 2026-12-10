@@ -4,17 +4,24 @@
 // Protocol: UTF-8 text lines ending with "\n", fields separated by a tab.
 //   client -> server   HELLO <protocol> <name>      first line
 //                      INFO                          a server-list query (answered, then closed)
-//                      AUTH <code>                   a Discord OAuth2 code (scope identify)
+//                      AUTH <ticket>                 a ticket from the central auth service
 //                      CHAT <text>                   PING                         BYE
-//   server -> client   WELCOME <server name> <motd>  NEEDAUTH <client id> <redirect uri>
+//   server -> client   WELCOME <server name> <motd>  NEEDAUTH <client id> <redirect uri> <auth url> <nonce>
 //                      AUTHOK <discord name>         AUTHFAIL <reason>
 //                      PLAYERS <name> <name> ...     CHAT <from> <text>           INFO <players> <max> <name> <mode>
 //                      KICK <reason>                 PONG
 // Config: server.cfg beside the exe (key = value, "ensure <resource>" lines, # comments). On the
 // first start in a console it is made by a few setup questions (name, max players, port,
-// password, server list, resources); after that it is read as it is. The Discord client secret is
-// only in discord.secret beside the exe (one line), never in any program or repository; without
-// it Discord sign-in is off. Built as "Launch Server.exe". Part of VI-MP (GPL-3.0-or-later).
+// password, server list, resources); after that it is read as it is.
+//
+// Discord sign-in (FiveM style), with one central auth service: the player's browser gives a
+// Discord code, the VI-MP client sends it with this server's nonce to the auth service, which alone
+// holds the Discord app's secret, asks Discord who the player is and gives a ticket (random,
+// single use, 2 minutes, for that nonce). This server checks the ticket with the auth service
+// (POST <auth_service>/verify), so community servers never need the secret. The auth service is
+// any Launch Server with discord.secret beside the exe (one line, never in a program or a
+// repository): it then also answers on auth_port (HTTP: POST /ticket, POST /verify).
+// Built as "Launch Server.exe". Part of VI-MP (GPL-3.0-or-later).
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -23,6 +30,7 @@
 #include <ws2tcpip.h>
 #include <Windows.h>
 #include <winhttp.h>
+#include <bcrypt.h>
 
 #include <algorithm>
 #include <atomic>
@@ -57,13 +65,15 @@ namespace
         bool discordRequired = true;
         std::string discordClientId = "1580396550281240709";
         std::string discordRedirect = "http://127.0.0.1:53134/callback";
-        std::string discordSecret;   // discord.secret
+        std::string discordSecret;   // discord.secret: this server is then the central auth service
+        std::string authUrl = "http://127.0.0.1:30121";   // the central auth service players' tickets are checked with
+        int authPort = 30121;        // where this server answers as the auth service (with discord.secret)
     } g_cfg;
 
     struct Client
     {
         SOCKET socket = INVALID_SOCKET;
-        std::string name, discordId, discordName, address;
+        std::string name, discordId, discordName, address, nonce;
         bool joined = false;
         std::mutex sendLock;
     };
@@ -149,12 +159,16 @@ namespace
             out << "ensure " << r << "\n";
         out << "\n"
                "# Discord sign-in (like FiveM): 1 = every player links their Discord account.\n"
-               "# The Discord application's client SECRET is NOT written here: put it alone\n"
-               "# on one line in the file discord.secret beside Launch Server.exe. Never\n"
-               "# share that file or put it on GitHub. Without it, Discord sign-in is off.\n"
+               "# Players are checked by the central VI-MP auth service (auth_service); this\n"
+               "# server never needs the Discord app's secret.\n"
                "discord_required = " << (g_cfg.discordRequired ? 1 : 0) << "\n"
                "discord_client_id = " << g_cfg.discordClientId << "\n"
-               "discord_redirect = " << g_cfg.discordRedirect << "\n";
+               "discord_redirect = " << g_cfg.discordRedirect << "\n"
+               "auth_service = " << g_cfg.authUrl << "\n\n"
+               "# Only for the central auth service: a file discord.secret beside the exe (the\n"
+               "# Discord app's client secret alone on one line, never shared, never on GitHub)\n"
+               "# makes this server the auth service too, on this TCP port.\n"
+               "auth_port = " << g_cfg.authPort << "\n";
     }
 
     // Asks one question in the console; Enter keeps `fallback`.
@@ -253,6 +267,8 @@ namespace
             else if (k == "discord_required") g_cfg.discordRequired = v == "1" || v == "true" || v == "on";
             else if (k == "discord_client_id") g_cfg.discordClientId = v;
             else if (k == "discord_redirect") g_cfg.discordRedirect = v;
+            else if (k == "auth_service") g_cfg.authUrl = v;
+            else if (k == "auth_port") g_cfg.authPort = std::atoi(v.c_str());
         }
         std::ifstream secret(ExeDir() / "discord.secret");
         std::getline(secret, g_cfg.discordSecret);
@@ -384,7 +400,183 @@ namespace
         return { JsonString(me, "id"), name };
     }
 
-    bool DiscordOn() { return g_cfg.discordRequired && !g_cfg.discordSecret.empty(); }
+    bool DiscordOn() { return g_cfg.discordRequired; }
+    bool AuthHost() { return !g_cfg.discordSecret.empty(); }
+
+    // 16 random bytes as hex (the system's generator).
+    std::string RandomHex()
+    {
+        unsigned char b[16] = {};
+        BCryptGenRandom(nullptr, b, sizeof(b), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        std::string h;
+        char x[3];
+        for (unsigned char c : b)
+        {
+            sprintf_s(x, "%02x", c);
+            h += x;
+        }
+        return h;
+    }
+
+    std::string FormValue(const std::string& form, const std::string& key)
+    {
+        const std::string k = key + "=";
+        for (std::size_t at = 0; at < form.size();)
+        {
+            std::size_t end = form.find('&', at);
+            if (end == std::string::npos)
+                end = form.size();
+            if (form.compare(at, k.size(), k) == 0)
+            {
+                std::string v = form.substr(at + k.size(), end - at - k.size()), out;
+                for (std::size_t i = 0; i < v.size(); ++i)
+                    if (v[i] == '%' && i + 2 < v.size())
+                    {
+                        out += static_cast<char>(std::strtol(v.substr(i + 1, 2).c_str(), nullptr, 16));
+                        i += 2;
+                    }
+                    else
+                        out += v[i] == '+' ? ' ' : v[i];
+                return out;
+            }
+            at = end + 1;
+        }
+        return {};
+    }
+
+    // A POST of a form to an http(s) URL; returns the body ("" on failure).
+    std::string Post(const std::string& url, const std::string& form)
+    {
+        std::string result;
+        std::wstring wurl = Wide(url + "/verify");
+        URL_COMPONENTS u{ sizeof(u) };
+        wchar_t host[256] = {}, path[1024] = {};
+        u.lpszHostName = host;
+        u.dwHostNameLength = 256;
+        u.lpszUrlPath = path;
+        u.dwUrlPathLength = 1024;
+        if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &u))
+            return result;
+        HINTERNET session = WinHttpOpen(L"VI-MP-Server", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!session)
+            return result;
+        WinHttpSetTimeouts(session, 8000, 8000, 8000, 8000);
+        if (HINTERNET conn = WinHttpConnect(session, host, u.nPort, 0))
+        {
+            if (HINTERNET req = WinHttpOpenRequest(conn, L"POST", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                   u.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0))
+            {
+                if (WinHttpSendRequest(req, L"Content-Type: application/x-www-form-urlencoded\r\n", static_cast<DWORD>(-1), const_cast<char*>(form.data()),
+                                       static_cast<DWORD>(form.size()), static_cast<DWORD>(form.size()), 0) &&
+                    WinHttpReceiveResponse(req, nullptr))
+                {
+                    char buf[4096];
+                    DWORD read = 0;
+                    while (result.size() < 16 * 1024 && WinHttpReadData(req, buf, sizeof(buf), &read) && read)
+                        result.append(buf, read);
+                }
+                WinHttpCloseHandle(req);
+            }
+            WinHttpCloseHandle(conn);
+        }
+        WinHttpCloseHandle(session);
+        return result;
+    }
+
+    // --- The central auth service (only with discord.secret) ---------------------------------
+    struct Ticket { std::string id, name, nonce; std::time_t until = 0; };
+    std::mutex g_ticketLock;
+    std::map<std::string, Ticket> g_tickets;
+
+    // One HTTP request: POST /ticket (code, nonce) -> "OK\t<ticket>\t<name>";
+    // POST /verify (ticket, nonce) -> "OK\t<discord id>\t<name>"; else "FAIL\t<reason>".
+    void AuthRequest(SOCKET s)
+    {
+        DWORD timeout = 10000;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+        std::string req;
+        char chunk[2048];
+        std::size_t headEnd = std::string::npos, need = 0;
+        for (;;)
+        {
+            const int n = recv(s, chunk, sizeof(chunk), 0);
+            if (n <= 0)
+                break;
+            req.append(chunk, n);
+            if (req.size() > 32 * 1024)
+                break;
+            if (headEnd == std::string::npos && (headEnd = req.find("\r\n\r\n")) != std::string::npos)
+            {
+                std::string lower = req.substr(0, headEnd);
+                std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                const auto cl = lower.find("content-length:");
+                need = headEnd + 4 + (cl == std::string::npos ? 0 : static_cast<std::size_t>(std::atoi(lower.c_str() + cl + 15)));
+            }
+            if (headEnd != std::string::npos && req.size() >= need)
+                break;
+        }
+        std::string answer = "FAIL\tbad request";
+        if (headEnd != std::string::npos)
+        {
+            const std::string first = req.substr(0, req.find("\r\n"));
+            const std::string body = req.substr(headEnd + 4);
+            std::time_t now = std::time(nullptr);
+            if (first.rfind("POST /ticket ", 0) == 0)
+            {
+                const std::string nonce = FormValue(body, "nonce");
+                const auto [id, name] = DiscordUser(FormValue(body, "code"));
+                if (id.empty() || nonce.empty())
+                    answer = "FAIL\tDiscord refused the sign-in";
+                else
+                {
+                    const std::string t = RandomHex() + RandomHex();
+                    std::lock_guard<std::mutex> l(g_ticketLock);
+                    for (auto it = g_tickets.begin(); it != g_tickets.end();)
+                        it = it->second.until < now ? g_tickets.erase(it) : std::next(it);
+                    g_tickets[t] = { id, name, nonce, now + 120 };
+                    answer = "OK\t" + t + "\t" + name;
+                    Log("auth: ticket for Discord " + name + " (" + id + ")");
+                }
+            }
+            else if (first.rfind("POST /verify ", 0) == 0)
+            {
+                std::lock_guard<std::mutex> l(g_ticketLock);
+                const auto it = g_tickets.find(FormValue(body, "ticket"));
+                if (it == g_tickets.end() || it->second.until < now || it->second.nonce != FormValue(body, "nonce"))
+                    answer = "FAIL\tunknown or expired ticket";
+                else
+                {
+                    answer = "OK\t" + it->second.id + "\t" + it->second.name;
+                    g_tickets.erase(it);   // single use
+                }
+            }
+        }
+        const std::string reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: " +
+                                  std::to_string(answer.size()) + "\r\n\r\n" + answer;
+        send(s, reply.data(), static_cast<int>(reply.size()), 0);
+        closesocket(s);
+    }
+
+    void AuthService()
+    {
+        SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(static_cast<u_short>(g_cfg.authPort));
+        a.sin_addr.s_addr = INADDR_ANY;
+        if (l == INVALID_SOCKET || bind(l, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || listen(l, 16) != 0)
+        {
+            Log("auth service: could not listen on TCP " + std::to_string(g_cfg.authPort));
+            return;
+        }
+        Log("central auth service (discord.secret found) on TCP " + std::to_string(g_cfg.authPort));
+        for (;;)
+        {
+            SOCKET s = accept(l, nullptr, nullptr);
+            if (s != INVALID_SOCKET)
+                std::thread(AuthRequest, s).detach();
+        }
+    }
 
     // --- One client ---------------------------------------------------------------------
     void Serve(std::shared_ptr<Client> c)
@@ -445,7 +637,10 @@ namespace
                         goto done;
                     }
                     if (DiscordOn())
-                        Send(*c, "NEEDAUTH\t" + g_cfg.discordClientId + "\t" + g_cfg.discordRedirect);
+                    {
+                        c->nonce = RandomHex();
+                        Send(*c, "NEEDAUTH\t" + g_cfg.discordClientId + "\t" + g_cfg.discordRedirect + "\t" + g_cfg.authUrl + "\t" + c->nonce);
+                    }
                     else
                     {
                         c->joined = true;
@@ -457,12 +652,16 @@ namespace
                 }
                 else if (cmd == "AUTH" && helloed && !c->joined && DiscordOn())
                 {
-                    const auto [id, name] = DiscordUser(Trim(arg));
-                    if (id.empty())
+                    // The ticket checked with the central auth service (single use, for our nonce).
+                    const std::string r = Post(g_cfg.authUrl, "ticket=" + UrlEncode(Trim(arg)) + "&nonce=" + UrlEncode(c->nonce));
+                    if (r.rfind("OK\t", 0) != 0)
                     {
                         Send(*c, "AUTHFAIL\tDiscord sign-in failed, try again.");
+                        Log(c->name + " from " + c->address + ": ticket refused (" + (r.empty() ? "auth service unreachable" : r) + ")");
                         continue;
                     }
+                    const auto sep = r.find('\t', 3);
+                    const std::string id = r.substr(3, sep - 3), name = sep == std::string::npos ? std::string() : r.substr(sep + 1);
                     c->discordId = id;
                     c->discordName = name;
                     c->joined = true;
@@ -547,7 +746,9 @@ int main(int argc, char** argv)
     }
     Log("VI-MP server \"" + g_cfg.name + "\" listening on TCP " + std::to_string(g_cfg.port) + ", " + std::to_string(g_cfg.maxPlayers) +
         " players max, " + (g_cfg.password.empty() ? "no password" : "password set") + ", " + (g_cfg.listed ? "listed" : "hidden") +
-        ", Discord sign-in " + (DiscordOn() ? "required" : (g_cfg.discordRequired ? "OFF (no discord.secret beside the exe)" : "off")));
+        ", Discord sign-in " + (DiscordOn() ? "required (auth service " + g_cfg.authUrl + ")" : "off"));
+    if (AuthHost())
+        std::thread(AuthService).detach();
     for (;;)
     {
         sockaddr_in from{};

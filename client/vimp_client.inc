@@ -143,12 +143,14 @@
     // One TCP connection; lines "<COMMAND>\t<fields...>\n" both ways. The reading thread posts
     // each line to the window (kNetLine). Discord sign-in, when the server asks: the browser
     // opens Discord's authorize page, which sends the player back to 127.0.0.1:53134/callback;
-    // the code goes to the server, which alone holds the app's secret.
+    // the code goes with the server's nonce to the central auth service (which alone holds the
+    // app's secret) for a ticket, and the ticket to the server, which checks it there.
     constexpr UINT kNetLine = WM_APP + 4;
     constexpr int kDefaultPort = 30120;
     SOCKET g_net = INVALID_SOCKET;
     HANDLE g_serverProc = nullptr;     // the server Host started
     std::wstring g_lobbyName, g_lobbyMotd, g_netStatus, g_chatInput, g_discordName;
+    std::string g_authUrl, g_authNonce;   // from the server's NEEDAUTH
     std::vector<std::wstring> g_lobbyPlayers, g_chat;
 
     void NetSend(const std::wstring& line)
@@ -250,7 +252,61 @@
         }
     }
 
-    // Discord sign-in: the browser, then the code caught on 127.0.0.1:53134 and sent to the server.
+    // A POST of a form to an http(s) URL; returns the body ("" on failure).
+    std::string PostForm(const std::string& url, const std::string& form)
+    {
+        std::string result;
+        const std::wstring wurl = Widen(url);
+        URL_COMPONENTS u{ sizeof(u) };
+        wchar_t host[256] = {}, path[1024] = {};
+        u.lpszHostName = host;
+        u.dwHostNameLength = 256;
+        u.lpszUrlPath = path;
+        u.dwUrlPathLength = 1024;
+        if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &u))
+            return result;
+        HINTERNET session = WinHttpOpen(L"VI-MP", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!session)
+            return result;
+        WinHttpSetTimeouts(session, 8000, 8000, 15000, 15000);
+        if (HINTERNET conn = WinHttpConnect(session, host, u.nPort, 0))
+        {
+            if (HINTERNET req = WinHttpOpenRequest(conn, L"POST", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                   u.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0))
+            {
+                if (WinHttpSendRequest(req, L"Content-Type: application/x-www-form-urlencoded\r\n", static_cast<DWORD>(-1), const_cast<char*>(form.data()),
+                                       static_cast<DWORD>(form.size()), static_cast<DWORD>(form.size()), 0) &&
+                    WinHttpReceiveResponse(req, nullptr))
+                {
+                    char buf[4096];
+                    DWORD read = 0;
+                    while (result.size() < 16 * 1024 && WinHttpReadData(req, buf, sizeof(buf), &read) && read)
+                        result.append(buf, read);
+                }
+                WinHttpCloseHandle(req);
+            }
+            WinHttpCloseHandle(conn);
+        }
+        WinHttpCloseHandle(session);
+        return result;
+    }
+
+    // The Discord code to the central auth service for a ticket (TICKET or LOGINFAILED line).
+    void AskTicket(const std::string& code)
+    {
+        auto* job = new std::string("code=" + code + "&nonce=" + g_authNonce + "\n" + g_authUrl);
+        CreateThread(nullptr, 0, [](LPVOID p) -> DWORD
+        {
+            const std::string j = *static_cast<std::string*>(p);
+            delete static_cast<std::string*>(p);
+            const auto nl = j.find('\n');
+            const std::string r = PostForm(j.substr(nl + 1) + "/ticket", j.substr(0, nl));
+            PostLine(r.rfind("OK\t", 0) == 0 ? "TICKET\t" + r.substr(3) : "LOGINFAILED\t" + (r.empty() ? std::string("auth") : r.substr(r.find('\t') + 1)));
+            return 0;
+        }, job, 0, nullptr);
+    }
+
+    // Discord sign-in: the browser, then the code caught on 127.0.0.1:53134 (LOGINCODE line).
     void DiscordLogin(const std::wstring& clientId, const std::wstring& redirect)
     {
         auto* job = new std::wstring(redirect);
