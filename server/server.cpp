@@ -75,8 +75,14 @@ namespace
         SOCKET socket = INVALID_SOCKET;
         std::string name, discordId, discordName, address, nonce;
         bool joined = false;
+        // In game: the lobby connection gets a session token (SESSION); the game's own connection
+        // (VI-MP.asi) shows it (GAME <token>) and then sends the player's state (POS).
+        std::string session;
+        int id = 0;
+        bool game = false;
         std::mutex sendLock;
     };
+    std::atomic<int> g_nextId{ 0 };
 
     std::mutex g_lock;
     std::vector<std::shared_ptr<Client>> g_clients;
@@ -299,6 +305,19 @@ namespace
         }
         for (auto& c : all)
             if (c->joined)
+                Send(*c, line);
+    }
+
+    // A line to every game connection but the player's own.
+    void BroadcastGames(const std::string& line, int except)
+    {
+        std::vector<std::shared_ptr<Client>> all;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            all = g_clients;
+        }
+        for (auto& c : all)
+            if (c->game && c->id != except)
                 Send(*c, line);
     }
 
