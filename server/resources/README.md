@@ -2,7 +2,7 @@
 
 A resource is a folder here (beside `Launch Server.exe`, in `resources\`) with an `fxmanifest.lua`.
 Start it with a line `ensure <folder>` in `server.cfg`, or type `start <folder>` in the server console.
-Scripts are **Lua 5.4**, written as for a FiveM server. Each resource runs on its own.
+Scripts are **Lua 5.4**, with the usual server functions of multiplayer mods (events, commands, players). Each resource runs on its own.
 
 ```lua
 -- fxmanifest.lua
@@ -16,7 +16,7 @@ dependency 'basic'            -- started first
 `server/*.lua` takes every matching file of that folder, in name order. `__resource.lua` is also read.
 Client scripts (`client_script`) are not run yet: VI-MP's game side has no Lua yet.
 
-## Functions (as in FiveM)
+## Functions
 
 | | |
 |---|---|

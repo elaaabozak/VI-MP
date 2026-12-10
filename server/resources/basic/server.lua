@@ -1,4 +1,4 @@
--- VI-MP example resource (server side). The functions are FiveM's: see resources\README.md.
+-- VI-MP example resource (server side). The functions: see resources\README.md.
 
 local function say(target, author, text)
     TriggerClientEvent('chat:addMessage', target, { args = { author, text } })

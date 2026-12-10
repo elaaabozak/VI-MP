@@ -11,10 +11,13 @@
 // fiber only reads and writes a shared state under a lock, so the game never waits on the network.
 //
 // Others are kept in a small buffer and shown 100 ms in the past, interpolated (vimp's design), as
-// peds of the game made with VI_CREATE_PED_ASYNC (your own character's model unless ped_model= is set
-// in mods\VI-MP\VI-MP.ini; draw_peds=0 there turns drawing off). They are also logged every 5 seconds
+// peds of the game made with _CREATE_PED_OUTFIT_VARIANT (a random everyday character, the same for
+// one player, unless ped_model= is set in mods\VI-MP\VI-MP.ini; draw_peds=0 there turns drawing off). They are also logged every 5 seconds
 // (name, position, distance). They walk, run and sprint with the game's own animations (motion=glide
 // in VI-MP.ini places them every frame instead). Not yet: cars, jumps, weapons, clothes.
+// The way the game's ped spawn is asked (the script's ped task token, the task pinned until done, the
+// spawned ped read from the finished task) follows VISE by letilav0 (MIT; see THIRD-PARTY.txt), for the
+// game build whose handlers it verified; on any other build the copies are not drawn.
 // Part of VI-MP (GPL-3.0-or-later).
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -24,12 +27,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <algorithm>
+#include <cwctype>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <string>
 #include <vector>
 #include "main.h"
+#include <intrin.h>
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -49,7 +55,7 @@ namespace
         { "GET_ENTITY_MODEL",                     0x6DEF2C9A2589560Cull, 0 },   // (Entity) -> u64 model
         { "REQUEST_MODEL",                        0x9DB903CF05D701C5ull, 0 },   // (model, 0)
         { "HAS_MODEL_LOADED",                     0x622A2E49ED7C4747ull, 0 },   // (model) -> bool
-        { "VI_CREATE_PED_ASYNC",                  0x84FAC91ED5FE7B56ull, 0 },   // (model, Vector3, heading, 10 more slots) -> task
+        { "_CREATE_PED_OUTFIT_VARIANT",           0x84FAC91ED5FE7B56ull, 0 },   // 14 cells incl. the script's ped task token -> async task
         { "DOES_ENTITY_EXIST",                    0xD1F0E9882BD42914ull, 0 },   // (Entity) -> bool
         { "DELETE_ENTITY",                        0x42E65B68B32C7387ull, 0 },   // (pointer to the 16-byte handle)
         { "SET_ENTITY_COORDS_NO_OFFSET",          0x53E25C7ADC65CCAEull, 0 },   // (Entity, Vector3, 4 more slots)
@@ -59,11 +65,14 @@ namespace
         { "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", 0x9268240B607556B2ull, 0 },   // (Entity, bool)
         { "SET_PED_KEEP_TASK",                    0xF043FD1068E2C789ull, 0 },   // (Entity, bool)
         { "TASK_GO_STRAIGHT_TO_COORD",            0xB0E190742894A84Bull, 0 },   // (Entity, 80-byte block as 10 slots)
+        { "SET_ENTITY_VISIBLE",                   0x37B27ED0E86B4B03ull, 0 },   // (Entity, bool)
+        { "SET_ENTITY_VISIBLE_REAL",              0x7CD027BC15860A21ull, 0 },   // (Entity, bool, bool)
+        { "RESET_ENTITY_ALPHA",                   0xB88626548BB4610Bull, 0 },   // (Entity)
     };
     enum NativeId { PLAYER_PED_ID, GET_ENTITY_COORDS, GET_ENTITY_HEADING, GET_ENTITY_HEALTH, GET_ENTITY_MODEL, REQUEST_MODEL,
                     HAS_MODEL_LOADED, VI_CREATE_PED_ASYNC, DOES_ENTITY_EXIST, DELETE_ENTITY, SET_ENTITY_COORDS_NO_OFFSET,
                     SET_ENTITY_HEADING, SET_ENTITY_AS_MISSION_ENTITY, SET_ENTITY_INVINCIBLE, SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
-                    SET_PED_KEEP_TASK, TASK_GO_STRAIGHT_TO_COORD, kNatives };
+                    SET_PED_KEEP_TASK, TASK_GO_STRAIGHT_TO_COORD, SET_ENTITY_VISIBLE, SET_ENTITY_VISIBLE_REAL, RESET_ENTITY_ALPHA, kNatives };
     static_assert(sizeof(g_nat) / sizeof(g_nat[0]) == kNatives, "one hash per NativeId");
 
     UINT64 N(NativeId id) { return g_nat[id].hash; }
@@ -86,20 +95,6 @@ namespace
                              SET_ENTITY_COORDS_NO_OFFSET, SET_ENTITY_HEADING })
             if (!N(id))
                 return false;
-        return true;
-    }
-
-    // Reads 16 bytes of the game's memory only if they are mapped and readable (no exception).
-    bool Read16(UINT64 addr, UINT64 out[2])
-    {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (addr < 0x10000 || !VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
-            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
-            !(mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY)))
-            return false;
-        if (addr + 16 > reinterpret_cast<UINT64>(mbi.BaseAddress) + mbi.RegionSize)
-            return false;
-        memcpy(out, reinterpret_cast<const void*>(addr), 16);
         return true;
     }
 
@@ -158,12 +153,14 @@ namespace
     {
         std::string name;
         std::deque<Snapshot> snaps;   // arrival order, a second at most
-        // The drawn copy (script fiber only): asked with VI_CREATE_PED_ASYNC, which gives a task; the
-        // game writes the new ped's handle at task + 0x28 once it has made it.
+        // The drawn copy (script fiber only): asked with _CREATE_PED_OUTFIT_VARIANT, whose task is kept
+        // (pinned: strong handle) until the game has made the ped.
         Entity ped{};
+        UINT64 model = 0, holder[4]{};
+        UINT32 strong = 0;
+        ULONGLONG modelAskedAt = 0;
         float blend = 0;              // the gait it was last told (0 standing, 1 walk, 2 run, 3 sprint)
         ULONGLONG nextTask = 0, offSince = 0;
-        UINT64 task = 0;
         ULONGLONG taskSince = 0, retryAt = 0;
         bool gone = false;
     };
@@ -172,6 +169,10 @@ namespace
     std::map<int, Remote> g_remotes;   // by player id
     struct Local { bool valid = false; float x = 0, y = 0, z = 0, heading = 0, speed = 0; ULONGLONG seq = 0; } g_local;
     int g_myId = 0;
+    // The admin menu (vimp_admin.inc): this player's role on the server (ROLE: 1 moderator, 2 admin),
+    // the server's answers to show (ADMINMSG) and the menu's commands to send (ADMIN). Under g_lock.
+    int g_serverRole = 0;
+    std::deque<std::string> g_adminIn, g_adminOut;
     volatile bool g_stop = false;
     std::string g_server, g_session;
 
@@ -221,6 +222,17 @@ namespace
         {
             g_myId = atoi(f[1].c_str());
             Log("VI-MP: connected to %s as player %d", g_server.c_str(), g_myId);
+        }
+        else if (f[0] == "ROLE" && f.size() >= 2)
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            g_serverRole = f[1] == "admin" ? 2 : f[1] == "moderator" ? 1 : 0;
+            Log("VI-MP: you are %s on this server: F1 opens the admin menu", f[1].c_str());
+        }
+        else if (f[0] == "ADMINMSG" && f.size() >= 2)
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            g_adminIn.push_back(f[1]);
         }
         else if (f[0] == "GAMEFAIL")
             Log("VI-MP: the server refused the game: %s", f.size() >= 2 ? f[1].c_str() : "?");
@@ -319,6 +331,13 @@ namespace
                         std::lock_guard<std::mutex> l(g_lock);
                         me = g_local;
                     }
+                    std::deque<std::string> admin;
+                    {
+                        std::lock_guard<std::mutex> l(g_lock);
+                        admin.swap(g_adminOut);
+                    }
+                    for (const std::string& line : admin)
+                        alive = alive && SendLine(s, line);
                     if (me.valid && me.seq != sentSeq)
                     {
                         sentSeq = me.seq;
@@ -372,11 +391,9 @@ namespace
     }
 
     // --- Drawing the others (draw_peds=1 and every native known) -------------------------------------
-    // Each other player is a ped of the game: made once (VI_CREATE_PED_ASYNC, the way the game's own
-    // scripts make one), kept out of the game's hands (mission entity, no reactions, invincible), then
+    // Each other player is a ped of the game: made once (_CREATE_PED_OUTFIT_VARIANT, the way the game's
+    // own scripts make one), kept out of the game's hands (mission entity, no reactions, invincible), then
     // moved toward where its player was 100 ms ago (Move below; placed every frame with motion=glide).
-    UINT64 g_model = 0;           // the model the copies are made with
-    bool g_modelAsked = false;
     ULONGLONG g_spawnBusyUntil = 0;   // one creation at a time
 
     bool Exists(const Entity& e) { return e.valid() && invoke<bool>(N(DOES_ENTITY_EXIST), e); }
@@ -385,36 +402,10 @@ namespace
     {
         if (e.valid() && N(DELETE_ENTITY) && Exists(e))
         {
-            UINT64 handle[2] = { e.type, e.id };   // DELETE_ENTITY takes the handle by address (and clears it)
+            alignas(16) UINT64 handle[2] = { e.type, e.id };   // DELETE_ENTITY takes the handle by address (and clears 16 bytes)
             invokeVoid(N(DELETE_ENTITY), reinterpret_cast<UINT64>(handle));
         }
         e = Entity{};
-    }
-
-    // The copies' model: ped_model= in VI-MP.ini, else your own character's (always loaded).
-    bool ModelReady()
-    {
-        if (!g_model)
-        {
-            g_model = g_set.pedModel;
-            if (!g_model)
-            {
-                const Entity me = invoke<Entity>(N(PLAYER_PED_ID));
-                if (me.valid())
-                    g_model = invoke<UINT64>(N(GET_ENTITY_MODEL), me);
-            }
-            if (!g_model)
-                return false;
-            Log("VI-MP: the other players are drawn with model %016llX", g_model);
-        }
-        if (invoke<bool>(N(HAS_MODEL_LOADED), g_model))
-            return true;
-        if (!g_modelAsked)
-        {
-            invokeVoid(N(REQUEST_MODEL), g_model, 0ull);
-            g_modelAsked = true;
-        }
-        return false;
     }
 
     void Place(const Entity& e, const Snapshot& s)
@@ -426,6 +417,13 @@ namespace
 
     void Adopt(Remote& r)
     {
+        // A ped the scripts spawn starts hidden: shown the way the title's own menu does.
+        if (N(RESET_ENTITY_ALPHA))
+            invokeVoid(N(RESET_ENTITY_ALPHA), r.ped);
+        if (N(SET_ENTITY_VISIBLE))
+            invokeVoid(N(SET_ENTITY_VISIBLE), r.ped, true);
+        if (N(SET_ENTITY_VISIBLE_REAL))
+            invokeVoid(N(SET_ENTITY_VISIBLE_REAL), r.ped, true, true);
         // The game must not drive, scare or kill the copy: its player does.
         if (N(SET_ENTITY_AS_MISSION_ENTITY))
             invokeVoid(N(SET_ENTITY_AS_MISSION_ENTITY), r.ped, true, true);
@@ -438,48 +436,266 @@ namespace
         Log("VI-MP: %s is drawn (ped %016llX:%016llX)", r.name.c_str(), r.ped.type, r.ped.id);
     }
 
-    // One step of making the copy: ask, then wait for the game to fill the task.
-    void Spawn(Remote& r, const Snapshot& s, ULONGLONG now)
+    // --- Making a copy: the game's own async ped spawn -----------------------------------------------
+    // The handler offsets VISE verified (game build 1.0.2.1). They are checked against this game's
+    // native table before anything is called; a mismatch turns drawing off instead of calling into
+    // whatever sits there in another build.
+    constexpr UINT64 kRvaRequestModel = 0x04461060ull, kRvaCreatePedVariant = 0x04BC8CF0ull, kRvaPlayerPedId = 0x04504480ull;
+    constexpr UINT64 kRvaTaskPin = 0x0381A110ull;     // strong-handle pin helper (holder[4], task)
+    constexpr UINT64 kRvaTaskUnpin = 0x0205D410ull;   // strong-handle unpin helper (holder[4], nullptr)
+    constexpr UINT64 kPedTaskTypeHash = 0x50C400F33D4A0D55ull;
+    UINT64 g_base = 0;
+    int g_spawnOk = -1;   // -1 not checked yet, 0 off (build differs or a fault), 1 on
+
+    bool Readable(UINT64 addr, size_t n)
     {
-        if (r.task)
-        {
-            UINT64 h[2] = {};
-            if (Read16(r.task + 0x28, h) && (h[0] | h[1]))
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (addr < 0x10000 || !VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            return false;
+        return addr + n <= reinterpret_cast<UINT64>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+    template <typename T> bool Rd(UINT64 addr, T& out)
+    {
+        if (!Readable(addr, sizeof(T)))
+            return false;
+        memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
+        return true;
+    }
+
+    bool SpawnSupported()
+    {
+        if (g_spawnOk >= 0)
+            return g_spawnOk == 1;
+        ShviStatus st{};
+        st.size = sizeof(st);
+        shviGetStatus(&st);
+        g_base = st.gameBase;
+        const UINT64 rm = shviNativeRva(0x9DB903CF05D701C5ull), cp = shviNativeRva(0x84FAC91ED5FE7B56ull), pp = shviNativeRva(0x6471F11FF69D8A77ull);
+        g_spawnOk = (g_base && rm == kRvaRequestModel && cp == kRvaCreatePedVariant && pp == kRvaPlayerPedId) ? 1 : 0;
+        if (g_spawnOk)
+            Log("VI-MP: game build checked (1.0.2.1 handlers), the other players can be drawn");
+        else
+            Log("VI-MP: this game build differs (REQUEST_MODEL at %llx, create at %llx): the other players are not drawn, only logged", rm, cp);
+        return g_spawnOk == 1;
+    }
+
+    UINT64 TlsBlock(int slot)
+    {
+        if (slot < 0 || slot >= 128)
+            return 0;
+        const UINT64 arr = __readgsqword(0x58);
+        UINT64 blk = 0;
+        if (arr < 0x10000 || !Rd(arr + static_cast<UINT64>(slot) * 8, blk) || blk < 0x10000)
+            return 0;
+        return blk;
+    }
+
+    UINT64 CallGetter(UINT64 fn, UINT64 ctx)
+    {
+        __try { return reinterpret_cast<UINT64 (*)(UINT64)>(fn)(ctx); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    }
+
+    // The script program now running on this thread (the game script whose native our tick rides on).
+    int g_tlsSlot = -1;
+    UINT64 CurrentProgram()
+    {
+        for (int pass = 0; pass < 2; ++pass)
+            for (int slot = 0; slot < 128; ++slot)
             {
-                r.ped = Entity{ h[0], h[1] };
-                r.task = 0;
-                g_spawnBusyUntil = 0;
-                Adopt(r);
+                if (pass == 0 && slot != g_tlsSlot)
+                    continue;
+                const UINT64 blk = TlsBlock(slot);
+                UINT64 ctx = 0, frameBase = 0, frame = 0, vtbl = 0, fn = 0;
+                if (!blk || !Rd(blk + 0x1478, ctx) || ctx < 0x10000 || !Rd(ctx + 0x40, frameBase) || !Rd(ctx + 0x48, frame) ||
+                    frameBase < 0x10000 || frame < frameBase || !Rd(ctx, vtbl) || vtbl < g_base || vtbl > g_base + 0x10000000 ||
+                    !Rd(vtbl + 0x20, fn) || fn < g_base || fn > g_base + 0x10000000)
+                    continue;
+                const UINT64 prog = CallGetter(fn, ctx);
+                UINT32 count = 0;
+                if (prog < 0x10000 || !Rd(prog + 0x144, count) || count == 0 || count > 64)
+                    continue;
+                g_tlsSlot = slot;
+                return prog;
             }
-            else if (now - r.taskSince > 15000)
+        return 0;
+    }
+
+    // The program's token for ped tasks: without it the spawn corrupts the script heap.
+    UINT32 PedTaskToken()
+    {
+        static UINT64 cachedProg = 0;
+        static UINT32 cachedToken = 0;
+        const UINT64 prog = CurrentProgram();
+        if (!prog)
+            return 0;
+        if (prog == cachedProg)
+            return cachedToken;
+        UINT32 count = 0;
+        UINT64 table = 0;
+        if (!Rd(prog + 0x144, count) || !Rd(prog + 0x148, table) || count == 0 || count > 64 || !Readable(table, count * 24ull))
+            return 0;
+        UINT32 blocks = 0;
+        for (UINT32 i = 0; i < count && blocks < 8192; ++i)
+        {
+            struct { UINT64 mod, reserved; UINT32 first, end; } e{};
+            memcpy(&e, reinterpret_cast<const void*>(table + i * 24ull), sizeof(e));
+            UINT64 records = 0;
+            if (e.mod < 0x10000 || e.end <= e.first || e.end - e.first > 200000 || !Rd(e.mod + 0x30, records) || records < 0x10000)
+                continue;
+            for (UINT32 first = e.first; first < e.end && blocks < 8192; first += 64, ++blocks)
             {
-                Log("VI-MP: the game did not make %s's ped (15 s), trying again in 10 s", r.name.c_str());
-                r.task = 0;
+                const UINT32 n = (e.end - first < 64) ? e.end - first : 64;
+                const UINT64 block = records + static_cast<UINT64>(first - e.first) * 136;
+                if (!Readable(block, n * 136ull))
+                    break;
+                for (UINT32 t = 0; t < n; ++t)
+                    if (*reinterpret_cast<const UINT64*>(block + t * 136ull + 0x10) == kPedTaskTypeHash)
+                    {
+                        cachedProg = prog;
+                        cachedToken = first + t;
+                        return cachedToken;
+                    }
+            }
+        }
+        cachedProg = prog;
+        cachedToken = 0;
+        return 0;
+    }
+
+    bool PinCall(UINT64 rva, UINT64* holder, void* task)
+    {
+        __try { reinterpret_cast<void (*)(void*, void*)>(g_base + rva)(holder, task); return true; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+
+    // Where a pinned task lives now (the script heap moves objects; the strong handle follows it).
+    UINT64 TaskAt(UINT32 handle)
+    {
+        const UINT64 blk = TlsBlock(g_tlsSlot);
+        UINT64 heap = 0, slots = 0, tagged = 0;
+        UINT32 stride = 0;
+        if (!handle || !blk || !Rd(blk + 0x1470, heap) || heap < 0x10000 || !Rd(heap + 0x1610, slots) || slots < 0x10000 ||
+            !Rd(heap + 0x161C, stride) || stride < 8 || stride > 0x1000 ||
+            !Rd(slots + static_cast<UINT64>((handle >> 4) & 0xFFFFFF) * stride, tagged))
+            return 0;
+        return tagged & 0x00FFFFFFFFFFFFFFull;
+    }
+
+    // Everyday characters of the game (MurmurHash3 model keys, from VISE's catalog): each other player
+    // gets one, picked from their id, so a player looks the same all session.
+    const UINT64 kModels[] = {
+        0x6F4A92E77592F563ull, 0x1DAA0FB76A94FC2Cull, 0xCB497456903293DEull, 0x3B629271B16A085Eull, 0xB50ECC15B661FDE5ull,
+        0xCDE2077F65E4A194ull, 0x66EC502F0BDDFF4Bull, 0x9A3A5AAAEE35D3E4ull, 0x09BA59DF13C72376ull, 0xDA38B803052ADE88ull,
+        0x0FFFDD3E009C810Bull, 0x8C3E134C5C6799EEull, 0x630E88BC4361AEE4ull, 0x1004A37EAECC10A3ull,
+    };
+
+    UINT64 ModelFor(int id)
+    {
+        if (g_set.pedModel)
+            return g_set.pedModel;
+        const UINT32 seed = static_cast<UINT32>(id) * 2654435761u;
+        return kModels[(seed >> 7) % (sizeof(kModels) / sizeof(kModels[0]))];
+    }
+
+    // One step of making the copy: ask once the model is in, then read the finished task.
+    void Spawn(int id, Remote& r, const Snapshot& s, ULONGLONG now)
+    {
+        if (!SpawnSupported())
+            return;
+        if (!r.model)
+        {
+            r.model = ModelFor(id);
+            Log("VI-MP: %s is drawn as model %016llX", r.name.c_str(), r.model);
+        }
+        if (r.strong)
+        {
+            UINT64 q[8]{};
+            const UINT64 at = TaskAt(r.strong);
+            if (at && Readable(at, sizeof(q)))
+            {
+                memcpy(q, reinterpret_cast<const void*>(at), sizeof(q));
+                const UINT32 status = static_cast<UINT32>((q[2] >> 16) & 0xFF);
+                if (status >= 5)
+                {
+                    PinCall(kRvaTaskUnpin, r.holder, nullptr);
+                    r.strong = 0;
+                    g_spawnBusyUntil = 0;
+                    if (status == 5 && q[4] == 0 && q[5])
+                    {
+                        r.ped = Entity{ q[5], q[6] };
+                        Adopt(r);
+                    }
+                    else
+                    {
+                        Log("VI-MP: the game refused %s's ped (status %u, error %llx), trying again in 10 s", r.name.c_str(), status, q[4]);
+                        r.retryAt = now + 10000;
+                    }
+                    return;
+                }
+            }
+            if (now - r.taskSince > 20000)
+            {
+                // A task still running is never unpinned (that corrupts the script heap): it stays pinned.
+                Log("VI-MP: %s's ped is not made after 20 s, asking again in 10 s", r.name.c_str());
+                r.strong = 0;
                 r.retryAt = now + 10000;
                 g_spawnBusyUntil = 0;
             }
             return;
         }
-        if (now < r.retryAt || now < g_spawnBusyUntil || !ModelReady())
+        if (now < r.retryAt || now < g_spawnBusyUntil)
             return;
-        // VI_CREATE_PED_ASYNC: model, position, heading, then 10 slots left at 0 (as the scripts' simple
-        // calls leave them). It answers with the request's task.
-        nativeInit(N(VI_CREATE_PED_ASYNC));
-        nativePush64(g_model);
-        nativePush(Vector3{ s.x, s.y, s.z, 0 });
-        nativePush(s.heading);
-        for (int i = 0; i < 10; ++i)
-            nativePush64(0);
-        const UINT64 task = *nativeCall();
-        if (task < 0x10000)
+        if (!invoke<bool>(N(HAS_MODEL_LOADED), r.model))
         {
-            Log("VI-MP: the game refused to make %s's ped, trying again in 10 s", r.name.c_str());
+            if (now >= r.modelAskedAt + 3000)
+            {
+                invokeVoid(N(REQUEST_MODEL), r.model);
+                r.modelAskedAt = now;
+            }
+            return;
+        }
+        const UINT32 token = PedTaskToken();
+        if (!token)
+        {
+            Log("VI-MP: no ped task token in the running script yet, %s waits", r.name.c_str());
+            r.retryAt = now + 2000;
+            return;
+        }
+        // {model, position, heading, 1, 0, 1, 0, 0, -15793149, 1, 0, 0, token}: the cells the title's
+        // own scripts pass (VISE's reading).
+        nativeInit(N(VI_CREATE_PED_ASYNC));
+        nativePush64(r.model);
+        nativePush(Vector3{ s.x, s.y, s.z + 0.2f, 0 });
+        nativePush(s.heading);
+        nativePush64(1);
+        nativePush64(0);
+        nativePush64(1);
+        nativePush64(0);
+        nativePush64(0);
+        nativePush64(static_cast<UINT32>(-15793149));
+        nativePush64(1);
+        nativePush64(0);
+        nativePush64(0);
+        nativePush64(token);
+        const UINT64 task = *nativeCall();
+        if (task < 0x10000 || !Readable(task, 0x40))
+        {
+            Log("VI-MP: the game refused to make %s's ped (task %llx), trying again in 10 s", r.name.c_str(), task);
             r.retryAt = now + 10000;
             return;
         }
-        r.task = task;
+        memset(r.holder, 0, sizeof(r.holder));
+        if (!PinCall(kRvaTaskPin, r.holder, reinterpret_cast<void*>(task)) || !static_cast<UINT32>(r.holder[0]))
+        {
+            Log("VI-MP: the spawn task could not be kept; drawing is turned off for safety");
+            g_spawnOk = 0;
+            return;
+        }
+        r.strong = static_cast<UINT32>(r.holder[0]);
         r.taskSince = now;
-        g_spawnBusyUntil = now + 15000;
+        g_spawnBusyUntil = now + 20000;
     }
 
     // --- Walking (vimp's foot logic, GPL-3.0, adapted) ------------------------------------------------
@@ -569,8 +785,8 @@ namespace
             {
                 if (draw)
                     DeletePed(r.ped);
-                if (r.task)
-                    g_spawnBusyUntil = 0;   // its ped, if the game still makes it, stays a stray NPC
+                if (r.strong)
+                    g_spawnBusyUntil = 0;   // its task stays pinned; the ped, if made, stays a stray NPC
                 it = g_remotes.erase(it);
                 continue;
             }
@@ -583,7 +799,7 @@ namespace
                     r.ped = Entity{};
                 }
                 if (!r.ped.valid())
-                    Spawn(r, s, now);
+                    Spawn(it->first, r, s, now);
                 else if (!g_set.walk || !N(TASK_GO_STRAIGHT_TO_COORD))
                     Place(r.ped, s);
                 else
@@ -610,8 +826,17 @@ namespace
                 const float d = sqrtf((s.x - me.x) * (s.x - me.x) + (s.y - me.y) * (s.y - me.y) + (s.z - me.z) * (s.z - me.z));
                 Log("VI-MP: %s (id %d) at x %.2f y %.2f z %.2f, heading %.1f, speed %.2f, %.1f m from you", r.name.c_str(), id, s.x, s.y, s.z,
                     s.heading, s.speed, d);
+                if (r.ped.valid())
+                {
+                    const Vector3 at = invoke<Vector3>(N(GET_ENTITY_COORDS), r.ped, false);
+                    Log("VI-MP:   its ped is at x %.2f y %.2f z %.2f (%s)", at.x, at.y, at.z, Exists(r.ped) ? "exists" : "gone");
+                }
+                else if (r.strong)
+                    Log("VI-MP:   its ped is being made");
             }
     }
+
+#include "vimp_admin.inc"
 
     void ScriptMain()
     {
@@ -623,6 +848,7 @@ namespace
         }
         LoadSettings();
         Log("VI-MP: hook ready (ScriptHookVI %s)", shviVersion());
+        keyboardHandlerRegister(admin::OnKey);   // F1 / F2: the admin menu (staff only)
 
         char server[256] = {}, session[128] = {};
         GetEnvironmentVariableA("VI_MP_SERVER", server, sizeof(server));
@@ -675,7 +901,10 @@ namespace
                 g_local = { true, p.x, p.y, p.z, heading, speed, g_local.seq + 1 };
             }
             if (online)
+            {
                 DrawOthers(draw);
+                admin::Tick(ped, p);
+            }
             if (now >= nextLog)
             {
                 nextLog = now + 5000;

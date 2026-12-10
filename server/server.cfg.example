@@ -37,9 +37,23 @@ public = 1
 # else to set up: no secret, no bot.
 discord_required = 1
 
-# The server list (like FiveM): a public server tells this list it is there.
+# The server list: a public server tells this list it is there.
 master_list = http://127.0.0.1:30110
 
 # 1: this server is the master list too (for everyone's servers), on this port.
 master = 0
 master_port = 30110
+
+# The loading screen players see while their game starts. A picture (.jpg or
+# .png, at most 8 MB) and a music (.mp3, at most 30 MB): files beside
+# Launch Server.exe (or full paths). VI-MP downloads them once. Empty: VI-MP's own.
+loading_image = 
+loading_music = 
+# A line under the server's name, and the server's Discord invite.
+loading_text = 
+discord_link = 
+
+# Staff, by Discord id (comma between ids). Admins: the admin menu in game
+# (F5 teleport to a player, F6 a vehicle). Moderators: teleport only.
+admins = 
+moderators = 

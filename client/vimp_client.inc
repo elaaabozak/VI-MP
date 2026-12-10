@@ -490,7 +490,7 @@
     {
         std::error_code ec;
         fs::create_directories(g_content / L"logs", ec);
-        std::ofstream out(g_content / L"logs" / L"vi-mp.log", std::ios::app);
+        std::ofstream out(g_content / L"logs" / L"VI-Launcher.log", std::ios::app);
         SYSTEMTIME t;
         GetLocalTime(&t);
         char stamp[32];
@@ -508,7 +508,7 @@
     constexpr int kDefaultPort = 30120;
     SOCKET g_net = INVALID_SOCKET;
     HANDLE g_serverProc = nullptr;     // the server Host started
-    std::wstring g_lobbyName, g_lobbyMotd, g_netStatus, g_chatInput, g_discordName;
+    std::wstring g_lobbyMotd, g_netStatus, g_chatInput, g_discordName;   // g_lobbyName: launcher.cpp
     std::vector<std::wstring> g_lobbyPlayers, g_chat;
     // g_mpServer / g_mpSession (launcher.cpp, read by Launch): the server's host:port and our
     // session token (SESSION), handed to the game as VI_MP_SERVER / VI_MP_SESSION for VI-MP.asi.
@@ -577,11 +577,12 @@
             PostLine("SERVERADDR\t" + Narrow(host) + ":" + Narrow(port));
             NetSend(L"HELLO\t1\t" + g_playerName + (password.empty() ? L"" : L"\t" + password));
             std::string buffer;
-            char chunk[2048];
-            for (int n; (n = recv(s, chunk, sizeof(chunk), 0)) > 0;)
+            std::vector<char> chunk(64 * 1024);   // big lines too: a server's loading screen files (ASSETDATA)
+            for (int n; (n = recv(s, chunk.data(), static_cast<int>(chunk.size()), 0)) > 0;)
             {
-                buffer.append(chunk, n);
-                for (auto nl = buffer.find('\n'); nl != std::string::npos; nl = buffer.find('\n'))
+                const std::size_t from = buffer.size();
+                buffer.append(chunk.data(), n);
+                for (auto nl = buffer.find('\n', from); nl != std::string::npos; nl = buffer.find('\n'))
                 {
                     std::string line = buffer.substr(0, nl);
                     buffer.erase(0, nl + 1);
@@ -611,6 +612,260 @@
             CloseHandle(g_serverProc);
             g_serverProc = nullptr;
         }
+    }
+
+    // --- A server's loading screen (LOADING, then ASSET for the files VI-MP lacks) --------------
+    // Joining goes straight into the game (no lobby): once the server's session and its loading
+    // screen's files are here, the game starts by itself.
+    std::string g_assetBuf[2];        // image, music: being received (ASSETDATA)
+    bool g_assetWait[2] = {};
+    bool g_autoPlay = false;          // set at WELCOME: start the game once ready
+
+    std::string FromBase64(const std::wstring& text)
+    {
+        static int value[256];
+        static bool made = false;
+        if (!made)
+        {
+            for (int& v : value)
+                v = -1;
+            const char* abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            for (int i = 0; i < 64; ++i)
+                value[static_cast<unsigned char>(abc[i])] = i;
+            made = true;
+        }
+        std::string out;
+        out.reserve(text.size() * 3 / 4);
+        unsigned acc = 0;
+        int bits = 0;
+        for (const wchar_t ch : text)
+        {
+            if (ch > 255 || value[ch] < 0)
+                continue;
+            acc = acc << 6 | static_cast<unsigned>(value[ch]);
+            bits += 6;
+            if (bits >= 8)
+            {
+                bits -= 8;
+                out += static_cast<char>(acc >> bits & 0xFF);
+            }
+        }
+        return out;
+    }
+
+    // The server's picture as a .bmp beside it (VI-SP's loading screen reads .bmp), and in memory
+    // for VI-MP's own cover.
+    void UseServerPicture(const std::string& bytes)
+    {
+        g_serverCover = DecodeImageBytes(bytes.data(), bytes.size(), 1920);
+        if (!g_serverCover)
+            return;
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = g_serverCover.w;
+        bi.bmiHeader.biHeight = g_serverCover.h;   // bottom-up, as a .bmp file keeps it
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 24;
+        bi.bmiHeader.biCompression = BI_RGB;
+        const int stride = (g_serverCover.w * 3 + 3) & ~3;
+        std::vector<BYTE> pixels(static_cast<std::size_t>(stride) * g_serverCover.h);
+        HDC dc = GetDC(nullptr);
+        const int rows = GetDIBits(dc, g_serverCover.bmp, 0, g_serverCover.h, pixels.data(), &bi, DIB_RGB_COLORS);
+        ReleaseDC(nullptr, dc);
+        if (rows != g_serverCover.h)
+            return;
+        BITMAPFILEHEADER fh{};
+        fh.bfType = 0x4D42;
+        fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+        fh.bfSize = fh.bfOffBits + static_cast<DWORD>(pixels.size());
+        bi.bmiHeader.biSizeImage = static_cast<DWORD>(pixels.size());
+        std::ofstream out(ServerFile(g_srvLoading.image, L".bmp"), std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(&fh), sizeof(fh));
+        out.write(reinterpret_cast<const char*>(&bi.bmiHeader), sizeof(BITMAPINFOHEADER));
+        out.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+    }
+
+    // LOADING <picture hash> <music hash> <line> <Discord>.
+    void OnServerLoading(const std::vector<std::wstring>& f)
+    {
+        g_srvLoading = {};
+        g_srvLoading.known = true;
+        g_srvLoading.image = f.size() >= 2 ? Narrow(f[1]) : std::string();
+        g_srvLoading.music = f.size() >= 3 ? Narrow(f[2]) : std::string();
+        g_srvLoading.text = f.size() >= 4 ? f[3] : std::wstring();
+        g_srvLoading.discord = f.size() >= 5 ? f[4] : std::wstring();
+        for (std::string* h : { &g_srvLoading.image, &g_srvLoading.music })
+            if (h->find_first_not_of("0123456789abcdef") != std::string::npos || h->size() > 32)
+                h->clear();   // only a hash names a file here
+        g_serverCover = {};
+        std::error_code ec;
+        fs::create_directories(g_content / L"data" / L"servers", ec);
+        g_assetWait[0] = !g_srvLoading.image.empty() && !fs::exists(ServerFile(g_srvLoading.image, L".img"), ec);
+        g_assetWait[1] = !g_srvLoading.music.empty() && !fs::exists(ServerFile(g_srvLoading.music, L".mp3"), ec);
+        if (!g_srvLoading.image.empty() && !g_assetWait[0])
+        {
+            std::ifstream in(ServerFile(g_srvLoading.image, L".img"), std::ios::binary);
+            const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            UseServerPicture(bytes);
+        }
+        for (int k = 0; k < 2; ++k)
+            if (g_assetWait[k])
+            {
+                g_assetBuf[k].clear();
+                NetSend(k == 0 ? L"ASSET\timage" : L"ASSET\tmusic");
+            }
+        if (g_assetWait[0] || g_assetWait[1])
+            g_status = T(L"Downloading the server's loading screen...", L"Téléchargement de l'écran de chargement du serveur...");
+    }
+
+    // ASSETDATA / ASSETEND: a file of the loading screen arriving.
+    void OnServerAsset(const std::vector<std::wstring>& f, bool end)
+    {
+        if (f.size() < 3)
+            return;
+        const int k = f[1] == L"image" ? 0 : f[1] == L"music" ? 1 : -1;
+        if (k < 0 || !g_assetWait[k])
+            return;
+        if (!end)
+        {
+            if (g_assetBuf[k].size() < (40u << 20))
+                g_assetBuf[k] += FromBase64(f[2]);
+            return;
+        }
+        g_assetWait[k] = false;
+        const std::string& hash = k == 0 ? g_srvLoading.image : g_srvLoading.music;
+        if (Narrow(f[2]) == hash && !g_assetBuf[k].empty())
+        {
+            std::ofstream(ServerFile(hash, k == 0 ? L".img" : L".mp3"), std::ios::binary | std::ios::trunc)
+                .write(g_assetBuf[k].data(), static_cast<std::streamsize>(g_assetBuf[k].size()));
+            if (k == 0)
+                UseServerPicture(g_assetBuf[k]);
+        }
+        g_assetBuf[k].clear();
+        g_assetBuf[k].shrink_to_fit();
+    }
+
+    void LobbyButton(HWND hwnd, int b);
+
+    // Joined, session and loading screen here: the game starts (no lobby to wait in).
+    void MaybeAutoPlay(HWND hwnd)
+    {
+        if (!g_autoPlay || g_mpSession.empty() || !g_srvLoading.known || g_assetWait[0] || g_assetWait[1])
+            return;
+        g_autoPlay = false;
+        g_status = T(L"Joining ", L"Connexion à ") + g_lobbyName + L"...";
+        LobbyButton(hwnd, 0);
+    }
+
+    // --- The menus' music (RCDATA 22, built into VI-MP.exe) -----------------------------------
+    // Stored scrambled in the exe (assets/vimp_music.bin, made by tools/scramble_music.py), so it is no
+    // readable file there; written unscrambled to a temporary file only while it plays (MCI needs a
+    // file), and that file is deleted when it stops. Off/on and its volume: the button at the top right.
+    RECT g_musicToggle{}, g_musicMinus{}, g_musicPlus{};
+    bool g_menuMusicPlaying = false;
+    fs::path g_menuMusicFile;
+
+    void MenuMusicStop()
+    {
+        if (g_menuMusicPlaying)
+            mciSendStringW(L"close vimpmenu", nullptr, 0, nullptr);
+        g_menuMusicPlaying = false;
+        if (!g_menuMusicFile.empty())
+        {
+            std::error_code ec;
+            fs::remove(g_menuMusicFile, ec);
+            g_menuMusicFile.clear();
+        }
+    }
+
+    void MenuMusicVolume()
+    {
+        if (g_menuMusicPlaying)
+            mciSendStringW((L"setaudio vimpmenu volume to " + std::to_wstring(g_menuMusicVol * 10)).c_str(), nullptr, 0, nullptr);
+    }
+
+    // Plays it when it is on, VI-MP's window shows its menus and no game runs; stops it otherwise.
+    void MenuMusicApply()
+    {
+        const bool want = IsMp() && g_menuMusicOn && g_menuMusicVol > 0 && !FindGamePid();
+        if (!want)
+        {
+            MenuMusicStop();
+            return;
+        }
+        if (g_menuMusicPlaying)
+        {
+            MenuMusicVolume();
+            return;
+        }
+        HRSRC res = FindResourceW(nullptr, MAKEINTRESOURCEW(22), RT_RCDATA);
+        HGLOBAL data = res ? LoadResource(nullptr, res) : nullptr;
+        if (!data)
+            return;
+        const DWORD size = SizeofResource(nullptr, res);
+        const auto* in = static_cast<const unsigned char*>(LockResource(data));
+        std::string bytes(size, '\0');
+        unsigned key = 0x9E3779B9u;   // the same stream as tools/scramble_music.py
+        for (DWORD i = 0; i < size; ++i)
+        {
+            key = key * 1664525u + 1013904223u;
+            bytes[i] = static_cast<char>(in[i] ^ static_cast<unsigned char>(key >> 24));
+        }
+        wchar_t dir[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, dir);
+        g_menuMusicFile = fs::path(dir) / (L"vimp-" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+        {
+            std::ofstream out(g_menuMusicFile, std::ios::binary | std::ios::trunc);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        }
+        const std::wstring open = L"open \"" + g_menuMusicFile.wstring() + L"\" type mpegvideo alias vimpmenu";
+        if (mciSendStringW(open.c_str(), nullptr, 0, nullptr) != 0)
+        {
+            std::error_code ec;
+            fs::remove(g_menuMusicFile, ec);
+            g_menuMusicFile.clear();
+            return;
+        }
+        g_menuMusicPlaying = true;
+        MenuMusicVolume();
+        mciSendStringW(L"play vimpmenu repeat", nullptr, 0, nullptr);
+    }
+
+    // The control at the top right, left of `right`: the note (on/off), then - volume +.
+    void PaintMusicControl(HDC dc, int right, int top)
+    {
+        const int h = 26;
+        g_musicPlus = { right - h, top, right, top + h };
+        g_musicMinus = { right - 3 * h - 52, top, right - 2 * h - 52, top + h };
+        g_musicToggle = { g_musicMinus.left - h - 8, top, g_musicMinus.left - 8, top + h };
+        const RECT value{ g_musicMinus.right, top, g_musicPlus.left, top + h };
+        BoxShape(dc, g_musicToggle, 0, g_menuMusicOn ? kPink : kPanel, g_menuMusicOn ? kPurple : kPanel, 240, 240);
+        BoxOutline(dc, g_musicToggle, 0, kWhite, 40, 1);
+        SelectObject(dc, g_font.icon);
+        PlainText(dc, g_menuMusicOn ? L"\xE767" : L"\xE74F", g_musicToggle, DT_CENTER | DT_VCENTER | DT_SINGLELINE, kWhite);
+        FillBox(dc, RECT{ g_musicMinus.left, top, g_musicPlus.right, top + h }, 0, kPanel, 228);
+        BoxOutline(dc, RECT{ g_musicMinus.left, top, g_musicPlus.right, top + h }, 0, kWhite, 30, 1);
+        SelectObject(dc, g_font.bold);
+        PlainText(dc, L"\x2212", g_musicMinus, DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_menuMusicOn ? kWhite : kMuted);
+        PlainText(dc, L"+", g_musicPlus, DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_menuMusicOn ? kWhite : kMuted);
+        SelectObject(dc, g_font.tiny);
+        PlainText(dc, std::to_wstring(g_menuMusicVol) + L" %", value, DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_menuMusicOn ? kWhite : kMuted);
+    }
+
+    // A click on the control: true when it took it.
+    bool MusicClick(POINT pt)
+    {
+        if (PtInRect(&g_musicToggle, pt))
+            g_menuMusicOn = !g_menuMusicOn;
+        else if (PtInRect(&g_musicMinus, pt))
+            g_menuMusicVol = std::max(0, g_menuMusicVol - (g_menuMusicVol > 10 ? 5 : 1));
+        else if (PtInRect(&g_musicPlus, pt))
+            g_menuMusicVol = std::min(100, g_menuMusicVol + (g_menuMusicVol >= 10 ? 5 : 1));
+        else
+            return false;
+        WritePrefs();
+        MenuMusicApply();
+        return true;
     }
 
     // --- Discord: who uses VI-MP (asked at start, "Initialisation") -------------------------
@@ -920,7 +1175,15 @@
     }
 
     // --- Friends: kept on this PC (friends.json), by Discord id --------------------------------
-    struct Friend { std::string id; std::wstring name; std::string avatar; };
+    struct Friend
+    {
+        std::string id;
+        std::wstring name;
+        std::string avatar;
+        bool discord = false;     // a Discord friend (Social SDK): not saved, not removed here
+        bool online = false;      // Discord says online (Social SDK)
+        std::wstring status;      // Discord's status and game, if the Social SDK is linked
+    };
     std::vector<Friend> g_friends;
 
     fs::path FriendsJson() { return ExeDirectory() / L"friends.json"; }
@@ -929,14 +1192,19 @@
     {
         std::ofstream out(FriendsJson(), std::ios::trunc | std::ios::binary);
         out << "{\n  \"friends\": [\n";
-        for (std::size_t i = 0; i < g_friends.size(); ++i)
+        std::vector<const Friend*> mine;
+        for (const Friend& f : g_friends)
+            if (!f.discord)
+                mine.push_back(&f);
+        for (std::size_t i = 0; i < mine.size(); ++i)
         {
-            std::string name = Narrow(g_friends[i].name);
+            const Friend& f = *mine[i];
+            std::string name = Narrow(f.name);
             for (char& ch : name)
                 if (ch == '"' || ch == '\\')
                     ch = '\'';
-            out << "    { \"id\": \"" << g_friends[i].id << "\", \"name\": \"" << name << "\", \"avatar\": \"" << g_friends[i].avatar << "\" }"
-                << (i + 1 < g_friends.size() ? "," : "") << "\n";
+            out << "    { \"id\": \"" << f.id << "\", \"name\": \"" << name << "\", \"avatar\": \"" << f.avatar << "\" }"
+                << (i + 1 < mine.size() ? "," : "") << "\n";
         }
         out << "  ]\n}\n";
     }
@@ -967,8 +1235,18 @@
 
     void AddFriend(const std::string& id, const std::wstring& name, const std::string& avatar)
     {
-        if (id.empty() || id == g_discordId || IsFriend(id) || id.find_first_not_of("0123456789") != std::string::npos)
+        if (id.empty() || id == g_discordId || id.find_first_not_of("0123456789") != std::string::npos)
             return;
+        for (Friend& f : g_friends)
+            if (f.id == id)
+            {
+                if (f.discord)
+                {
+                    f.discord = false;   // a Discord friend kept here too
+                    SaveFriends();
+                }
+                return;
+            }
         g_friends.push_back({ id, name.empty() ? Widen(id) : name, avatar });
         SaveFriends();
         FetchAvatar(id, avatar);
@@ -1187,7 +1465,7 @@
         }
     }
 
-    // --- VI-MP: side bar (like a FiveM menu), page header, profile -------------------------
+    // --- VI-MP: side bar, page header, profile -------------------------
     constexpr int kNavW = kMpNavW, kNavItems = 6;
     RECT g_navPanel{}, g_nav[kNavItems]{}, g_statTiles[4]{}, g_cards[2]{};
     Anim g_navAnim[kNavItems], g_cardAnim[2];
@@ -1316,6 +1594,8 @@
         SelectObject(dc, g_font.normal);
         PlainText(dc, sub, RECT{ left + 70, 66, client.right - 300, 90 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kMuted);
         DrawDevBadge(dc, g_side.right, 40);
+        const int badge = TextWidth(dc, g_font.tiny, T(L"IN DEVELOPMENT", L"EN DÉVELOPPEMENT")) + 24;
+        PaintMusicControl(dc, g_side.right - badge - 14, 40);
     }
 
     // A small statistic: a square of the accent with its icon, then its name and value.
@@ -1390,7 +1670,7 @@
         Panel(dc, g_serverList);
         int online = 0;
         for (const Friend& f : g_friends)
-            online += FriendSeen(f.id) ? 1 : 0;
+            online += FriendSeen(f.id) || f.online ? 1 : 0;
         Label(dc, T(L"Your friends", L"Tes amis"), RECT{ g_serverList.left + 24, g_serverList.top + 16, g_serverList.right - 24, g_serverList.top + 36 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, kSoftPink);
         Label(dc, std::to_wstring(online) + T(L" online / ", L" en ligne / ") + std::to_wstring(g_friends.size()),
               RECT{ g_serverList.left + 24, g_serverList.top + 16, g_serverList.right - 24, g_serverList.top + 36 }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -1399,7 +1679,8 @@
         std::vector<int> order(g_friends.size());
         for (std::size_t i = 0; i < order.size(); ++i)
             order[i] = static_cast<int>(i);
-        std::stable_sort(order.begin(), order.end(), [](int a, int b) { return (FriendSeen(g_friends[a].id) != nullptr) > (FriendSeen(g_friends[b].id) != nullptr); });
+        const auto rank = [](const Friend& f) { return FriendSeen(f.id) ? 2 : f.online ? 1 : 0; };
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rank(g_friends[a]) > rank(g_friends[b]); });
         g_friendJoin.assign(g_friends.size(), RECT{});
         g_friendRemove.assign(g_friends.size(), RECT{});
         const int shown = std::min(static_cast<int>(order.size()), VisibleFriends());
@@ -1420,16 +1701,23 @@
             PlainText(dc, f.name, RECT{ r.left + 62, r.top + 4, r.right - 220, r.top + 24 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kWhite);
             SelectObject(dc, g_font.normal);
             const int cy = r.top + 34;
-            FillBox(dc, RECT{ r.left + 62, cy - 4, r.left + 70, cy + 4 }, 0, seen ? RGB(80, 220, 130) : RGB(110, 100, 125), 255);
-            PlainText(dc, seen ? T(L"Online on ", L"En ligne sur ") + seen->server : std::wstring(T(L"Offline (or on a server you do not know)", L"Hors ligne (ou sur un serveur que tu ne connais pas)")),
-                      RECT{ r.left + 78, r.top + 24, r.right - 220, r.bottom - 2 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, seen ? RGB(150, 230, 180) : kMuted);
+            const bool lit = seen || f.online;
+            FillBox(dc, RECT{ r.left + 62, cy - 4, r.left + 70, cy + 4 }, 0, seen ? RGB(80, 220, 130) : f.online ? RGB(90, 160, 240) : RGB(110, 100, 125), 255);
+            const std::wstring where = seen ? T(L"Online on ", L"En ligne sur ") + seen->server
+                                            : !f.status.empty() ? L"Discord : " + f.status
+                                                                : std::wstring(T(L"Offline (or on a server you do not know)", L"Hors ligne (ou sur un serveur que tu ne connais pas)"));
+            PlainText(dc, where, RECT{ r.left + 78, r.top + 24, r.right - 220, r.bottom - 2 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                      seen ? RGB(150, 230, 180) : lit ? RGB(160, 200, 245) : kMuted);
             // Join (online) and remove.
             const RECT rm{ r.right - 44, r.top + 8, r.right - 14, r.bottom - 8 };
-            g_friendRemove[i] = rm;
-            const bool rmHot = PtInRect(&rm, g_mouse) != 0;
-            FillBox(dc, rm, 0, rmHot ? RGB(200, 60, 90) : kWhite, static_cast<BYTE>(rmHot ? 200 : 14));
-            SelectObject(dc, g_font.icon);
-            PlainText(dc, L"\xE711", rm, DT_CENTER | DT_VCENTER | DT_SINGLELINE, rmHot ? kWhite : kMuted);
+            if (!f.discord)   // Discord's own friends are removed on Discord
+            {
+                g_friendRemove[i] = rm;
+                const bool rmHot = PtInRect(&rm, g_mouse) != 0;
+                FillBox(dc, rm, 0, rmHot ? RGB(200, 60, 90) : kWhite, static_cast<BYTE>(rmHot ? 200 : 14));
+                SelectObject(dc, g_font.icon);
+                PlainText(dc, L"\xE711", rm, DT_CENTER | DT_VCENTER | DT_SINGLELINE, rmHot ? kWhite : kMuted);
+            }
             if (seen && !seen->address.empty())
             {
                 const RECT join{ r.right - 170, r.top + 8, r.right - 54, r.bottom - 8 };

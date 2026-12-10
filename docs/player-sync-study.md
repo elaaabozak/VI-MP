@@ -11,7 +11,7 @@ A read-only study. Nothing here is built yet.
   - `vimp-proto`: messages and codec
   - `vimp-net`: UDP with reliable and sequenced channels, fragmentation, and NAT punch
   - `vimp-server`
-  - `vimp-script`: Lua 5.4 resources in the FiveM style
+  - `vimp-script`: Lua 5.4 resources
   - `vimp-asi`: the in-game client, a Script Hook VI plugin
   - `vimp-launcher`
 - **How players are synced:**
@@ -66,7 +66,7 @@ Read-only reading of the GitHub sources. No release binary was downloaded or run
 
 | | vimp (Geckomacabre) | Kerosene Multi (Satanas1275) | 4PlayersCoop (vyksav) | ScriptHookVI (nanoeray) |
 |---|---|---|---|---|
-| What it is | Online multiplayer, FiveM style | Online co-op (lobbies) | **Local** co-op on one PC: 2–4 pads, shared camera; online only by streaming the screen with Parsec | A script hook (native calls, script fibers, `.asi` mods): no multiplayer by itself |
+| What it is | Online multiplayer, community servers | Online co-op (lobbies) | **Local** co-op on one PC: 2–4 pads, shared camera; online only by streaming the screen with Parsec | A script hook (native calls, script fibers, `.asi` mods): no multiplayer by itself |
 | License | GPL-3.0-or-later | **CC BY-NC-SA 4.0**: non-commercial, share-alike, **not GPL-compatible**; read the design, do not copy the code | **No license**: all rights reserved, read only | **MIT**: can be used and modified with credit |
 | Runs on | larp with its built-in Script Hook VI (`LARP_SHVI=1`, a larp build shipped in their pack) | ViceHook (`ViceHook.dll`) under the VIctory emulator | larp 1.2.4 + Script Hook VI (`shvi_core.dll`, binary only) + their own `larp-coop.exe` | larp (through `winmm.dll` beside the runner) or darner |
 | Network | Own UDP server, NAT punch, Lua resources | Third-party ROCKNITE relay nodes (no own server) | None | — |

@@ -30,10 +30,10 @@
 // keeps the banned players (console: ban, unban, bans): their Discord id, IP address and PC (two
 // hashes VI-MP makes from the motherboard's id and Windows' install id, mixed with this server's
 // own salt in server.id: the same PC gives other hashes on other servers). Any one matching: refused.
-// Server list (like FiveM): a public server tells the master list it is there every minute
+// Server list: a public server tells the master list it is there every minute
 // (POST <master_list>/heartbeat); the list checks that it answers before showing it. The master
 // list is any Launch Server with "master = 1" (no secret either; HTTP GET /list on master_port).
-// Resources (FiveM style): Lua scripts in resources\<name>\ with an fxmanifest.lua, started by
+// Resources: Lua scripts in resources\<name>\ with an fxmanifest.lua, started by
 // "ensure <name>" in server.cfg (scripting.hpp, resources\README.md). Chat lines starting with "/" are
 // commands; the console takes commands too (help, status, start / stop / restart <resource>, ...).
 // "set <name> <value>" lines in server.cfg are convars (GetConvar).
@@ -52,6 +52,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <atomic>
 #include <cstdio>
 #include <ctime>
@@ -86,7 +87,32 @@ namespace
         std::string masterUrl = "http://127.0.0.1:30110";      // the master server list public servers tell they are there
         bool master = false;         // this server is the master list too
         int masterPort = 30110;      // where it answers as the master list
+        // What players see while their game loads (VI-MP's loading screen): a picture and a music of
+        // this server's (files beside Launch Server.exe), a line and the server's Discord invite.
+        std::string loadingImage, loadingMusic, loadingText, discordLink;
+        // Staff by Discord id: admins get the whole admin menu in game (teleport, vehicles);
+        // moderators teleport only (kick and ban: the console, for now).
+        std::vector<std::string> admins, moderators;
     } g_cfg;
+
+    std::vector<std::string> IdList(const std::string& v)
+    {
+        std::vector<std::string> out;
+        std::string cur;
+        for (const char ch : v + ",")
+            if (ch >= '0' && ch <= '9')
+                cur += ch;
+            else if (!cur.empty())
+            {
+                out.push_back(cur);
+                cur.clear();
+            }
+        return out;
+    }
+
+    // The loading screen's files, read once at start; sent to players who do not have them yet.
+    struct Asset { std::string bytes, hash; };
+    Asset g_loadingImage, g_loadingMusic;
 
     struct Client
     {
@@ -154,7 +180,7 @@ namespace
         return found;
     }
 
-    // Writes server.cfg from g_cfg, every line explained (FiveM server.cfg style).
+    // Writes server.cfg from g_cfg, every line explained.
     void WriteConfig(const fs::path& cfg)
     {
         std::ofstream out(cfg);
@@ -190,11 +216,23 @@ namespace
                "# server knows their Discord id (bans: bans.txt, console \"ban <id>\"). Nothing\n"
                "# else to set up: no secret, no bot.\n"
                "discord_required = " << (g_cfg.discordRequired ? 1 : 0) << "\n\n"
-               "# The server list (like FiveM): a public server tells this list it is there.\n"
+               "# The server list: a public server tells this list it is there.\n"
                "master_list = " << g_cfg.masterUrl << "\n\n"
                "# 1: this server is the master list too (for everyone's servers), on this port.\n"
                "master = " << (g_cfg.master ? 1 : 0) << "\n"
-               "master_port = " << g_cfg.masterPort << "\n";
+               "master_port = " << g_cfg.masterPort << "\n\n"
+               "# The loading screen players see while their game starts. A picture (.jpg or\n"
+               "# .png, at most 8 MB) and a music (.mp3, at most 30 MB): files beside\n"
+               "# Launch Server.exe (or full paths). VI-MP downloads them once. Empty: VI-MP's own.\n"
+               "loading_image = " << g_cfg.loadingImage << "\n"
+               "loading_music = " << g_cfg.loadingMusic << "\n"
+               "# A line under the server's name, and the server's Discord invite.\n"
+               "loading_text = " << g_cfg.loadingText << "\n"
+               "discord_link = " << g_cfg.discordLink << "\n\n"
+               "# Staff, by Discord id (comma between ids). Admins: the admin menu in game\n"
+               "# (F5 teleport to a player, F6 a vehicle). Moderators: teleport only.\n"
+               "admins = \n"
+               "moderators = \n";
     }
 
     // Asks one question in the console; Enter keeps `fallback`.
@@ -274,7 +312,7 @@ namespace
                 continue;
             if (line.rfind("set ", 0) == 0 || line.rfind("sets ", 0) == 0 || line.rfind("setr ", 0) == 0)
             {
-                // set <name> <value> (FiveM's convars; quotes around the value are taken off)
+                // set <name> <value> (convars; quotes around the value are taken off)
                 std::string rest = Trim(line.substr(line.find(' ') + 1));
                 const auto sp = rest.find_first_of(" \t");
                 const std::string k = rest.substr(0, sp);
@@ -307,6 +345,12 @@ namespace
             else if (k == "discord_client_id") g_cfg.discordClientId = v;
             else if (k == "master_list") g_cfg.masterUrl = v;
             else if (k == "master") g_cfg.master = v == "1" || v == "true" || v == "on" || v == "yes";
+            else if (k == "loading_image") g_cfg.loadingImage = v;
+            else if (k == "loading_music") g_cfg.loadingMusic = v;
+            else if (k == "loading_text") g_cfg.loadingText = v;
+            else if (k == "discord_link") g_cfg.discordLink = v;
+            else if (k == "admins") g_cfg.admins = IdList(v);
+            else if (k == "moderators") g_cfg.moderators = IdList(v);
             else if (k == "master_port") g_cfg.masterPort = std::atoi(v.c_str());
             // Older keys (the central auth service, gone): ignored.
         }
@@ -370,6 +414,75 @@ namespace
 
     std::string RandomHex();
 
+    // --- The loading screen's files -------------------------------------------------------------
+    std::string Fnv64Hex(const std::string& data)
+    {
+        unsigned long long h = 1469598103934665603ull;
+        for (const unsigned char ch : data)
+            h = (h ^ ch) * 1099511628211ull;
+        char out[17];
+        sprintf_s(out, "%016llx", h);
+        return out;
+    }
+
+    // A file beside the exe (or a full path), at most `limit` bytes.
+    Asset ReadAsset(const std::string& name, std::size_t limit, const char* what)
+    {
+        Asset a;
+        if (name.empty())
+            return a;
+        fs::path path = fs::path(std::u8string(name.begin(), name.end()));
+        if (path.is_relative())
+            path = ExeDir() / path;
+        std::error_code ec;
+        const auto size = fs::file_size(path, ec);
+        if (ec || size == 0 || size > limit)
+        {
+            Log(std::string("loading ") + what + " \"" + name + "\" not used: " + (ec ? "not found" : "too big (at most " + std::to_string(limit / 1048576) + " MB)"));
+            return a;
+        }
+        std::ifstream in(path, std::ios::binary);
+        a.bytes.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        a.hash = Fnv64Hex(a.bytes);
+        Log(std::string("loading ") + what + ": " + name + " (" + std::to_string(a.bytes.size() / 1024) + " KB)");
+        return a;
+    }
+
+    void ReadLoadingAssets()
+    {
+        g_loadingImage = ReadAsset(g_cfg.loadingImage, 8u << 20, "picture");
+        g_loadingMusic = ReadAsset(g_cfg.loadingMusic, 30u << 20, "music");
+    }
+
+    std::string Base64(const char* data, std::size_t size)
+    {
+        static const char* abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve((size + 2) / 3 * 4);
+        for (std::size_t i = 0; i < size; i += 3)
+        {
+            const unsigned v = static_cast<unsigned char>(data[i]) << 16 | (i + 1 < size ? static_cast<unsigned char>(data[i + 1]) << 8 : 0) |
+                               (i + 2 < size ? static_cast<unsigned char>(data[i + 2]) : 0);
+            out += abc[v >> 18 & 63];
+            out += abc[v >> 12 & 63];
+            out += i + 1 < size ? abc[v >> 6 & 63] : '=';
+            out += i + 2 < size ? abc[v & 63] : '=';
+        }
+        return out;
+    }
+
+    // ASSET image|music: the file in lines of base64 (ASSETDATA), then ASSETEND with its hash.
+    void SendAsset(Client& c, const std::string& kind)
+    {
+        const Asset& a = kind == "image" ? g_loadingImage : g_loadingMusic;
+        if (a.bytes.empty())
+            return;
+        constexpr std::size_t kChunk = 48 * 1024;
+        for (std::size_t at = 0; at < a.bytes.size(); at += kChunk)
+            Send(c, "ASSETDATA\t" + kind + "\t" + Base64(a.bytes.data() + at, std::min(kChunk, a.bytes.size() - at)));
+        Send(c, "ASSETEND\t" + kind + "\t" + a.hash);
+    }
+
     // A lobby connection that has joined: its id and session token for its game (SESSION).
     void Joined(Client& c)
     {
@@ -379,6 +492,8 @@ namespace
         c.session = RandomHex();
         Send(c, "WELCOME\t" + g_cfg.name + "\t" + g_cfg.motd);
         Send(c, "SESSION\t" + c.session + "\t" + std::to_string(c.id));
+        // LOADING <picture hash> <music hash> <line> <Discord>: VI-MP asks for the files it lacks (ASSET).
+        Send(c, "LOADING\t" + g_loadingImage.hash + "\t" + g_loadingMusic.hash + "\t" + g_cfg.loadingText + "\t" + g_cfg.discordLink);
     }
 
     // The resources may refuse a player (playerConnecting); then KICK with their reason.
@@ -412,6 +527,7 @@ namespace
                     shutdown(o->socket, SD_BOTH);
             c.id = (*lobby)->id;
             c.name = (*lobby)->name;
+            c.discordId = (*lobby)->discordId;
             c.game = true;
             for (auto& o : g_clients)
                 if (o->game && o->id != c.id && !o->lastPos.empty())
@@ -420,6 +536,12 @@ namespace
         BOOL noDelay = TRUE;   // small lines 20 times a second: no Nagle delay
         setsockopt(c.socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
         Send(c, "GAMEOK\t" + std::to_string(c.id));
+        // ROLE admin|moderator: the game's admin menu (F5 teleport, F6 vehicle) for this player.
+        const auto in = [&](const std::vector<std::string>& ids) { return !c.discordId.empty() && std::find(ids.begin(), ids.end(), c.discordId) != ids.end(); };
+        if (in(g_cfg.admins))
+            Send(c, "ROLE\tadmin");
+        else if (in(g_cfg.moderators))
+            Send(c, "ROLE\tmoderator");
         for (auto& o : others)
             Send(c, "POS\t" + std::to_string(o->id) + "\t" + o->name + "\t" + o->lastPos);
         return true;
@@ -969,6 +1091,84 @@ namespace
     }
 
     // The server's console (and ExecuteCommand from a resource): its own commands, then the resources'.
+    // --- Test bots (console "bot"): fake players walking in a circle beside a player in game, so one
+    // person can check that the others are drawn and move. They exist only as POS lines to the games.
+    struct Bot { int id; std::string name; double cx, cy, cz, angle; };
+    std::mutex g_botLock;
+    std::vector<Bot> g_bots;
+
+    void BotThread()
+    {
+        constexpr double kRadius = 4.0, kSpeed = 1.4, kStep = 0.05;
+        for (;;)
+        {
+            Sleep(50);
+            std::vector<Bot> bots;
+            {
+                std::lock_guard<std::mutex> l(g_botLock);
+                for (Bot& b : g_bots)
+                    b.angle += kSpeed * kStep / kRadius;
+                bots = g_bots;
+            }
+            for (const Bot& b : bots)
+            {
+                const double x = b.cx + kRadius * std::cos(b.angle), y = b.cy + kRadius * std::sin(b.angle);
+                // The game's headings are radians (GET_ENTITY_HEADING; facing -sin h, cos h): walking round, anticlockwise.
+                double heading = std::fmod(b.angle, 2 * 3.14159265358979);
+                if (heading < 0)
+                    heading += 2 * 3.14159265358979;
+                char line[160];
+                sprintf_s(line, "POS\t%d\t%s\t%.3f\t%.3f\t%.3f\t%.2f\t%.3f", b.id, b.name.c_str(), x, y, b.cz, heading, kSpeed);
+                BroadcastGames(line, -1);
+            }
+        }
+    }
+
+    // bot [name]: a test bot beside the first player in game; bot clear: they all go.
+    void BotCommand(const std::string& arg)
+    {
+        static std::once_flag started;
+        if (arg == "clear" || arg == "remove")
+        {
+            std::vector<Bot> gone;
+            {
+                std::lock_guard<std::mutex> l(g_botLock);
+                gone.swap(g_bots);
+            }
+            for (const Bot& b : gone)
+                BroadcastGames("GONE\t" + std::to_string(b.id), -1);
+            Log(std::to_string(gone.size()) + " test bot(s) removed");
+            return;
+        }
+        std::string pos, nearName;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            for (auto& c : g_clients)
+                if (c->game && !c->lastPos.empty())
+                {
+                    pos = c->lastPos;
+                    nearName = c->name;
+                    break;
+                }
+        }
+        float x = 0, y = 0, z = 0;
+        if (pos.empty() || sscanf_s(pos.c_str(), "%f\t%f\t%f", &x, &y, &z) != 3)
+        {
+            Log("bot: nobody is in the game yet (press Play in VI-MP first)");
+            return;
+        }
+        std::call_once(started, [] { std::thread(BotThread).detach(); });
+        Bot b{ ++g_nextId, Clean(arg.empty() ? "Bot" : arg, 24), x + 6.0, y, z, 0.0 };
+        if (b.name.empty())
+            b.name = "Bot";
+        {
+            std::lock_guard<std::mutex> l(g_botLock);
+            b.name += " " + std::to_string(g_bots.size() + 1);
+            g_bots.push_back(b);
+        }
+        Log("test bot \"" + b.name + "\" (id " + std::to_string(b.id) + ") walks in a circle beside " + nearName + "; \"bot clear\" removes the bots");
+    }
+
     void ConsoleCommand(const std::string& raw)
     {
         const std::string line = Trim(raw);
@@ -979,7 +1179,7 @@ namespace
         const std::string arg = line.size() > cmd.size() ? Trim(line.substr(cmd.size())) : std::string();
         if (cmd == "help")
         {
-            Log("console: help, status, say <text>, kick <id> [reason], ban <id | discord id> [reason], unban <discord id | ip>, bans, start | stop | restart | ensure <resource>, resources, refresh, quit");
+            Log("console: help, status, say <text>, kick <id> [reason], ban <id | discord id> [reason], unban <discord id | ip>, bans, bot [name] | bot clear (test players), start | stop | restart | ensure <resource>, resources, refresh, quit");
             std::string list;
             for (const std::string& c : vimp::script::Commands())
                 list += (list.empty() ? "" : ", ") + c;
@@ -1054,6 +1254,8 @@ namespace
             for (const auto& b : bans)
                 Log("  " + (b[0].empty() ? std::string("-") : b[0]) + "  " + b[1] + "  IP " + (b[3].empty() ? std::string("-") : b[3]) + (b[2].empty() ? "" : "  (" + b[2] + ")"));
         }
+        else if (cmd == "bot" || cmd == "bots")
+            BotCommand(arg);
         else if (cmd == "say" && !arg.empty())
             Broadcast("CHAT\tConsole\t" + Clean(arg, 200));
         else if (cmd == "kick" && !arg.empty())
@@ -1155,6 +1357,23 @@ namespace
                     RelayPos(*c, arg);
                     continue;
                 }
+                if (cmd == "ADMIN" && c->game)
+                {
+                    // The game's admin menu: kick / ban <id> [reason], for this server's staff only.
+                    const auto staff = [&](const std::vector<std::string>& ids) { return !c->discordId.empty() && std::find(ids.begin(), ids.end(), c->discordId) != ids.end(); };
+                    const std::string what = arg.substr(0, arg.find('\t')), rest = arg.find('\t') == std::string::npos ? std::string() : Trim(arg.substr(arg.find('\t') + 1));
+                    if (!staff(g_cfg.admins) && !staff(g_cfg.moderators))
+                        Send(*c, "ADMINMSG\tNot staff on this server.");
+                    else if ((what == "kick" || what == "ban") && !rest.empty())
+                    {
+                        Log(c->name + " (staff, Discord " + c->discordId + "): " + what + " " + rest);
+                        ConsoleCommand(what + " " + rest);
+                        Send(*c, "ADMINMSG\tDone: " + what + " " + rest);
+                    }
+                    else
+                        Send(*c, "ADMINMSG\tUse: kick <id> [reason]  /  ban <id> [reason]");
+                    continue;
+                }
                 if (cmd == "HELLO" && !helloed)
                 {
                     helloed = true;
@@ -1252,6 +1471,8 @@ namespace
                 }
                 else if (cmd == "PING")
                     Send(*c, "PONG");
+                else if (cmd == "ASSET" && c->joined && (arg == "image" || arg == "music"))
+                    SendAsset(*c, arg);
                 else if (cmd == "BYE")
                     goto done;
             }
@@ -1358,6 +1579,7 @@ int main(int argc, char** argv)
         " players max, " + (g_cfg.password.empty() ? "no password" : "password set") + ", " + (g_cfg.listed ? "listed" : "hidden") +
         ", Discord sign-in " + (g_cfg.discordRequired ? "required" : "off"));
     LoadSalt();
+    ReadLoadingAssets();
     if (g_cfg.master)
         std::thread(MasterService).detach();
     // In the server list: every minute, "I am here" to the master list (which checks we answer).
