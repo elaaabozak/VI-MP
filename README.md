@@ -17,16 +17,12 @@ Multiplayer for [VI-SP](https://github.com/elaaabozak/VI-SP) (*in development*).
 
 Build the server alone: Visual Studio 2022, then `cmake -S . -B build` and `cmake --build build --config Release`.
 
-Not there yet: players seeing each other in the game.
-
 ## Français
 
 - `server/` — le serveur dédié, `Launch Server.exe` : port TCP 30120, liste des joueurs, chat, mot de passe, serveur listé ou caché. Au premier lancement il pose quelques questions (nom, joueurs, mot de passe, port...) et écrit `server.cfg` à côté (voir `server/server.cfg.example`). Les ressources vont dans `resources\` avec des lignes `ensure <nom>`. Les joueurs sont identifiés par Discord (pas de secret, pas de bot : chaque serveur demande lui-même à Discord) ; `bans.txt` et la commande `ban` de la console bloquent les joueurs bannis. Les serveurs publics apparaissent dans la liste maître (`docs/discord-and-server-list.md`).
 - `client/` — le client VI-MP (liste des serveurs, salon avec joueurs et chat, rejoindre `motdepasse@ip:port`, héberger, connexion Discord). Il fait partie du programme VI Launcher et se compile depuis le dépôt VI-SP, qui inclut ce dépôt dans `vi-mp/`.
 
 Compiler le serveur seul : Visual Studio 2022, puis `cmake -S . -B build` et `cmake --build build --config Release`.
-
-Pas encore là : les joueurs qui se voient dans le jeu.
 
 ## License
 
