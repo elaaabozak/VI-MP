@@ -53,9 +53,8 @@
         if (!fs::exists(ServersJson()))
         {
             std::ofstream out(ServersJson(), std::ios::trunc);
-            out << "{\n  \"_comment\": \"EXAMPLES only: replace with real servers. Fields: name, address (host:port), mode, players, max_players.\",\n"
+            out << "{\n  \"_comment\": \"Your servers. Add one per line: { \\\"name\\\": \\\"My server\\\", \\\"address\\\": \\\"host:port\\\", \\\"mode\\\": \\\"Free roam\\\", \\\"players\\\": 0, \\\"max_players\\\": 32 }\",\n"
                    "  \"servers\": [\n"
-                   "    { \"name\": \"Local server (example)\", \"address\": \"127.0.0.1:30120\", \"mode\": \"Free roam\", \"players\": 0, \"max_players\": 32 }\n"
                    "  ]\n}\n";
         }
         std::ifstream in(ServersJson(), std::ios::binary);
@@ -73,7 +72,8 @@
             row.mode = Widen(JsonField(obj, "mode"));
             row.players = std::atoi(JsonField(obj, "players").c_str());
             row.maxPlayers = std::atoi(JsonField(obj, "max_players").c_str());
-            if (!row.address.empty())
+            // The placeholder row older versions wrote ("Local server (example)") is not shown.
+            if (!row.address.empty() && row.name.find(L"(example)") == std::wstring::npos)
                 g_servers.push_back(row);
             at = end;
         }
@@ -454,7 +454,8 @@
         if (g_servers.empty())
         {
             SelectObject(dc, g_font.normal);
-            ShadowText(dc, T(L"No server in servers.json.", L"Aucun serveur dans servers.json."), ServerRect(0), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            ShadowText(dc, T(L"No server yet: Host starts yours, or type an address in Direct connect.", L"Pas encore de serveur : Héberger lance le tien, ou tape une adresse dans Connexion directe."),
+                       ServerRect(0), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         // Under the list: what VI-MP is for now.
         {

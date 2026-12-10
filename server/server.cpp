@@ -400,8 +400,12 @@ namespace
         return { JsonString(me, "id"), name };
     }
 
-    bool DiscordOn() { return g_cfg.discordRequired; }
     bool AuthHost() { return !g_cfg.discordSecret.empty(); }
+    // Whether the auth service answered (checked at start and every minute). Unreachable (no
+    // public service yet, or this PC without discord.secret), players join without Discord and
+    // are told so (NOAUTH), so local and LAN games still work.
+    std::atomic<bool> g_authReachable{ false };
+    bool DiscordOn() { return g_cfg.discordRequired && (AuthHost() || g_authReachable); }
 
     // 16 random bytes as hex (the system's generator).
     std::string RandomHex()
@@ -636,6 +640,8 @@ namespace
                         Send(*c, "KICK\tThe server is full.");
                         goto done;
                     }
+                    if (g_cfg.discordRequired && !DiscordOn())
+                        Send(*c, "NOAUTH");
                     if (DiscordOn())
                     {
                         c->nonce = RandomHex();
@@ -746,9 +752,21 @@ int main(int argc, char** argv)
     }
     Log("VI-MP server \"" + g_cfg.name + "\" listening on TCP " + std::to_string(g_cfg.port) + ", " + std::to_string(g_cfg.maxPlayers) +
         " players max, " + (g_cfg.password.empty() ? "no password" : "password set") + ", " + (g_cfg.listed ? "listed" : "hidden") +
-        ", Discord sign-in " + (DiscordOn() ? "required (auth service " + g_cfg.authUrl + ")" : "off"));
+        ", Discord sign-in " + (!g_cfg.discordRequired ? std::string("off") : AuthHost() ? "required (this server is the auth service)" : "required when the auth service " + g_cfg.authUrl + " answers"));
     if (AuthHost())
         std::thread(AuthService).detach();
+    else if (g_cfg.discordRequired)
+        std::thread([] {
+            for (bool first = true;; first = false)
+            {
+                // Any answer from /verify (even FAIL) means the service is there.
+                const bool up = !Post(g_cfg.authUrl, "ticket=probe&nonce=probe").empty();
+                if (first || up != g_authReachable)
+                    Log(std::string("auth service ") + g_cfg.authUrl + (up ? " reachable: Discord sign-in required" : " unreachable: players join without Discord sign-in"));
+                g_authReachable = up;
+                Sleep(60000);
+            }
+        }).detach();
     for (;;)
     {
         sockaddr_in from{};
