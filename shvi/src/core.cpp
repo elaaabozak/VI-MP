@@ -693,7 +693,7 @@ EXPORT void scriptWait(DWORD time)
     } else Sleep(time);
 }
 
-static thread_local u64 t_args[32]; static thread_local u64 t_ret[8]; static thread_local int t_argc; static thread_local u64 t_hash;
+alignas(32) static thread_local u64 t_args[32]; alignas(32) static thread_local u64 t_ret[8]; static thread_local int t_argc; static thread_local u64 t_hash;
 
 EXPORT void nativeInit(UINT64 hash) { t_hash = hash; t_argc = 0; }
 EXPORT void nativePush64(UINT64 val) { if (t_argc < 32) t_args[t_argc++] = val; }
@@ -725,6 +725,8 @@ EXPORT void keyboardHandlerUnregister(KeyboardHandler h)
 // ScriptHookVI extras
 struct ShviStatus { int size; int ready; int natives; int nativesSeen; int ticks; unsigned scriptThread; UINT64 tickNative; UINT64 gameBase; };
 EXPORT int shviNativeExists(UINT64 hash) { return g_ready && g_byHash.count(hash) ? 1 : 0; }
+// Offset of a native's handler from the game image's base (0 if unknown): lets a mod check the game build.
+EXPORT UINT64 shviNativeRva(UINT64 hash) { if (!g_ready) return 0; auto it = g_byHash.find(hash); return it == g_byHash.end() ? 0 : (UINT64)((u8*)it->second->addr - g_base); }
 EXPORT void shviGetStatus(ShviStatus* s)
 {
     if (!s || s->size < (int)sizeof(ShviStatus)) return;

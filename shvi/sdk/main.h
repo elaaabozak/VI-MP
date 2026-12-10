@@ -30,6 +30,8 @@ IMPORT void keyboardHandlerUnregister(KeyboardHandler handler);
 // --- ScriptHookVI extras
 struct ShviStatus { int size; int ready; int natives; int nativesSeen; int ticks; unsigned scriptThread; UINT64 tickNative; UINT64 gameBase; };
 IMPORT int shviNativeExists(UINT64 hash);
+// Offset of a native's handler from the game image's base (0 if unknown); same build = same offsets.
+IMPORT UINT64 shviNativeRva(UINT64 hash);
 IMPORT void shviGetStatus(ShviStatus* status);
 // Hash of a native by name, from the shared table mods\ScriptHookVI\natives.ini; 0 if not known yet.
 IMPORT UINT64 shviNativeByName(const char* name);

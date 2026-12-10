@@ -1,4 +1,4 @@
-// VI-MP server resources: Lua 5.4 scripts in the FiveM style (see scripting.hpp and resources/README.md).
+// VI-MP server resources: Lua 5.4 scripts (see scripting.hpp and resources/README.md).
 // Part of VI-MP (GPL-3.0-or-later). Lua: lua/ (MIT, Lua.org, PUC-Rio).
 #include "scripting.hpp"
 
@@ -559,7 +559,7 @@ namespace vimp::script
             lua_pushvalue(L, 2);
             lua_rawseti(L, -2, id);
             lua_pop(L, 2);
-            // FiveM's event data: { key = name, id = id }, for RemoveEventHandler.
+            // The event data: { key = name, id = id }, for RemoveEventHandler.
             lua_createtable(L, 0, 2);
             lua_pushstring(L, name);
             lua_setfield(L, -2, "key");
@@ -589,7 +589,7 @@ namespace vimp::script
 
         int L_RegisterNetEvent(lua_State* L)
         {
-            // Clients cannot raise server events yet; with a function it is also a handler (FiveM).
+            // Clients cannot raise server events yet; with a function it is also a handler.
             if (lua_isfunction(L, 2))
                 return L_AddEventHandler(L);
             return 0;
@@ -709,7 +709,7 @@ namespace vimp::script
             lua_createtable(L, static_cast<int>(ids.size()), 0);
             for (size_t i = 0; i < ids.size(); ++i)
             {
-                lua_pushstring(L, std::to_string(ids[i]).c_str());   // FiveM gives the ids as strings
+                lua_pushstring(L, std::to_string(ids[i]).c_str());   // the ids are given as strings
                 lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
             }
             return 1;
@@ -1060,7 +1060,7 @@ namespace vimp::script
             lua_pushglobaltable(L);
             luaL_setfuncs(L, fns, 0);
             lua_pop(L, 1);
-            // Citizen.CreateThread / Wait / SetTimeout / Trace, as FiveM scripts often write them.
+            // Citizen.CreateThread / Wait / SetTimeout / Trace, as scripts often write them.
             lua_createtable(L, 0, 4);
             lua_pushcfunction(L, L_CreateThread);
             lua_setfield(L, -2, "CreateThread");

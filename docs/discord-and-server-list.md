@@ -30,7 +30,7 @@ the Discord account itself.
 
 The Discord app (developer portal) needs the redirect `http://127.0.0.1:53134/callback`.
 
-## The server list (like FiveM)
+## The server list
 - The master list is any `Launch Server.exe` with `master = 1` in `server.cfg` (TCP `master_port`,
   default 30110). No secret: it only lists servers.
 - A public server (`public = 1`) sends `POST <master_list>/heartbeat` (`port=<port>`) every

@@ -1,7 +1,7 @@
-// VI-MP server resources: Lua 5.4 scripts in the FiveM style.
+// VI-MP server resources: Lua 5.4 scripts.
 //
 // A resource is a folder in resources\ beside Launch Server.exe, started by "ensure <name>" in
-// server.cfg (or "start <name>" in the server console). It has an fxmanifest.lua (FiveM's format,
+// server.cfg (or "start <name>" in the server console). It has an fxmanifest.lua (the usual format,
 // __resource.lua also read) naming its scripts:
 //
 //   fx_version 'cerulean'
@@ -9,7 +9,7 @@
 //   shared_script 'config.lua'
 //   server_scripts { 'server/*.lua' }
 //
-// Each resource runs in its own Lua state. The functions they get are FiveM's server functions, as far
+// Each resource runs in its own Lua state. The functions they get are the usual Lua server functions for this kind of mod, as far
 // as VI-MP has them (see README.md in this folder for the list): events (AddEventHandler, TriggerEvent,
 // TriggerClientEvent, CancelEvent, the global "source"), RegisterCommand, players (GetPlayers,
 // GetPlayerName, GetPlayerIdentifiers, GetPlayerEndpoint, GetPlayerPing, DropPlayer), threads
