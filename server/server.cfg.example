@@ -32,10 +32,14 @@ public = 1
 # Resources (mods, scripts) to load, one "ensure <folder>" per line.
 # Each is a folder in the resources folder beside Launch Server.exe.
 
-# Discord sign-in (like FiveM): 1 = every player links their Discord account.
-# The Discord application's client SECRET is NOT written here: put it alone
-# on one line in the file discord.secret beside Launch Server.exe. Never
-# share that file or put it on GitHub. Without it, Discord sign-in is off.
+# Discord: 1 = every player is signed in with Discord (VI-MP does it), so this
+# server knows their Discord id (bans: bans.txt, console "ban <id>"). Nothing
+# else to set up: no secret, no bot.
 discord_required = 1
-discord_client_id = 1580396550281240709
-discord_redirect = http://127.0.0.1:53134/callback
+
+# The server list (like FiveM): a public server tells this list it is there.
+master_list = http://127.0.0.1:30110
+
+# 1: this server is the master list too (for everyone's servers), on this port.
+master = 0
+master_port = 30110

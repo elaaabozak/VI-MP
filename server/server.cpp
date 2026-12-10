@@ -4,23 +4,39 @@
 // Protocol: UTF-8 text lines ending with "\n", fields separated by a tab.
 //   client -> server   HELLO <protocol> <name>      first line
 //                      INFO                          a server-list query (answered, then closed)
-//                      AUTH <ticket>                 a ticket from the central auth service
+//                      HWID <hash> <hash>            this PC (for bans): two hashes made with NEEDDISCORD's salt
+//                      DISCORD <access token>        the player's Discord sign-in (after NEEDDISCORD)
 //                      CHAT <text>                   PING                         BYE
-//   server -> client   WELCOME <server name> <motd>  NEEDAUTH <client id> <redirect uri> <auth url> <nonce>
+//   server -> client   WELCOME <server name> <motd>  NEEDDISCORD <salt>
 //                      AUTHOK <discord name>         AUTHFAIL <reason>
-//                      PLAYERS <name> <name> ...     CHAT <from> <text>           INFO <players> <max> <name> <mode>
-//                      KICK <reason>                 PONG
+//                      PLAYERS <name> <name> ...     PROFILES <name>|<discord id>|<avatar> ...
+//                      CHAT <from> <text>            KICK <reason>                PONG
+//                      INFO <players> <max> <name> <mode> <open|password> <discord ids, comma separated>
+//                      SESSION <token> <id>          (after WELCOME: the token the game shows with GAME)
+// In game (VI-MP.asi, its own connection, ~20 lines a second):
+//   game -> server     GAME <token>                  first line, the lobby's session token
+//                      POS <x> <y> <z> <heading> <speed> [<more fields>]
+//   server -> game     GAMEOK <id>                   GAMEFAIL <reason>
+//                      POS <id> <name> <x> <y> <z> <heading> <speed> [...]   another player's state
+//                      GONE <id>                     that player has left the game
 // Config: server.cfg beside the exe (key = value, "ensure <resource>" lines, # comments). On the
 // first start in a console it is made by a few setup questions (name, max players, port,
 // password, server list, resources); after that it is read as it is.
 //
-// Discord sign-in (FiveM style), with one central auth service: the player's browser gives a
-// Discord code, the VI-MP client sends it with this server's nonce to the auth service, which alone
-// holds the Discord app's secret, asks Discord who the player is and gives a ticket (random,
-// single use, 2 minutes, for that nonce). This server checks the ticket with the auth service
-// (POST <auth_service>/verify), so community servers never need the secret. The auth service is
-// any Launch Server with discord.secret beside the exe (one line, never in a program or a
-// repository): it then also answers on auth_port (HTTP: POST /ticket, POST /verify).
+// Discord (to know who plays, for bans): VI-MP signs the player in with Discord on its own (no
+// secret anywhere: Discord's implicit grant) and gives this server the player's access token; this
+// server asks Discord whose it is (GET /api/oauth2/@me, for VI-MP's Discord app only). No central
+// service, nothing to set up: every server checks its players itself. bans.txt beside the exe
+// keeps the banned players (console: ban, unban, bans): their Discord id, IP address and PC (two
+// hashes VI-MP makes from the motherboard's id and Windows' install id, mixed with this server's
+// own salt in server.id: the same PC gives other hashes on other servers). Any one matching: refused.
+// Server list (like FiveM): a public server tells the master list it is there every minute
+// (POST <master_list>/heartbeat); the list checks that it answers before showing it. The master
+// list is any Launch Server with "master = 1" (no secret either; HTTP GET /list on master_port).
+// Resources (FiveM style): Lua scripts in resources\<name>\ with an fxmanifest.lua, started by
+// "ensure <name>" in server.cfg (scripting.hpp, resources\README.md). Chat lines starting with "/" are
+// commands; the console takes commands too (help, status, start / stop / restart <resource>, ...).
+// "set <name> <value>" lines in server.cfg are convars (GetConvar).
 // Built as "Launch Server.exe". Part of VI-MP (GPL-3.0-or-later).
 
 #ifndef NOMINMAX
@@ -32,7 +48,10 @@
 #include <winhttp.h>
 #include <bcrypt.h>
 
+#include "scripting.hpp"
+
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <cstdio>
 #include <ctime>
@@ -63,23 +82,32 @@ namespace
         bool listed = true;            // answers server-list queries (INFO)
         std::vector<std::string> resources;   // "ensure <name>" lines: folders in resources\ beside the exe
         bool discordRequired = true;
-        std::string discordClientId = "1580396550281240709";
-        std::string discordRedirect = "http://127.0.0.1:53134/callback";
-        std::string discordSecret;   // discord.secret: this server is then the central auth service
-        std::string authUrl = "http://127.0.0.1:30121";   // the central auth service players' tickets are checked with
-        int authPort = 30121;        // where this server answers as the auth service (with discord.secret)
+        std::string discordClientId = "1580396550281240709";   // VI-MP's Discord app (tokens of other apps are refused)
+        std::string masterUrl = "http://127.0.0.1:30110";      // the master server list public servers tell they are there
+        bool master = false;         // this server is the master list too
+        int masterPort = 30110;      // where it answers as the master list
     } g_cfg;
 
     struct Client
     {
         SOCKET socket = INVALID_SOCKET;
-        std::string name, discordId, discordName, address, nonce;
+        std::string name, discordId, discordName, discordAvatar, address;
+        std::string hw1, hw2;          // this PC (HWID): the motherboard, the Windows install
         bool joined = false;
+        // In game: the lobby connection gets a session token (SESSION); the game's own connection
+        // (VI-MP.asi) shows it (GAME <token>) and then sends the player's state (POS).
+        std::string session;
+        int id = 0;
+        bool game = false;
+        std::string lastPos;           // a game connection's last POS fields (sent to games that join later)
+        std::string dropReason;        // why the server closed it (kicked by a resource or the console)
         std::mutex sendLock;
     };
+    std::atomic<int> g_nextId{ 0 };
 
     std::mutex g_lock;
     std::vector<std::shared_ptr<Client>> g_clients;
+    std::map<std::string, std::string> g_convars;   // "set <name> <value>" lines of server.cfg
     std::atomic<bool> g_running{ true };
 
     fs::path ExeDir()
@@ -158,17 +186,15 @@ namespace
         for (const auto& r : g_cfg.resources)
             out << "ensure " << r << "\n";
         out << "\n"
-               "# Discord sign-in (like FiveM): 1 = every player links their Discord account.\n"
-               "# Players are checked by the central VI-MP auth service (auth_service); this\n"
-               "# server never needs the Discord app's secret.\n"
-               "discord_required = " << (g_cfg.discordRequired ? 1 : 0) << "\n"
-               "discord_client_id = " << g_cfg.discordClientId << "\n"
-               "discord_redirect = " << g_cfg.discordRedirect << "\n"
-               "auth_service = " << g_cfg.authUrl << "\n\n"
-               "# Only for the central auth service: a file discord.secret beside the exe (the\n"
-               "# Discord app's client secret alone on one line, never shared, never on GitHub)\n"
-               "# makes this server the auth service too, on this TCP port.\n"
-               "auth_port = " << g_cfg.authPort << "\n";
+               "# Discord: 1 = every player is signed in with Discord (VI-MP does it), so this\n"
+               "# server knows their Discord id (bans: bans.txt, console \"ban <id>\"). Nothing\n"
+               "# else to set up: no secret, no bot.\n"
+               "discord_required = " << (g_cfg.discordRequired ? 1 : 0) << "\n\n"
+               "# The server list (like FiveM): a public server tells this list it is there.\n"
+               "master_list = " << g_cfg.masterUrl << "\n\n"
+               "# 1: this server is the master list too (for everyone's servers), on this port.\n"
+               "master = " << (g_cfg.master ? 1 : 0) << "\n"
+               "master_port = " << g_cfg.masterPort << "\n";
     }
 
     // Asks one question in the console; Enter keeps `fallback`.
@@ -236,7 +262,7 @@ namespace
             if (wizard)
                 Wizard();
             else
-                ResourceFolders();   // the folder exists for later
+                g_cfg.resources = ResourceFolders();   // hosted by VI-MP: every resource there (the examples)
             WriteConfig(cfg);
         }
         g_cfg.resources.clear();
@@ -246,6 +272,19 @@ namespace
             line = Trim(line);
             if (line.empty() || line[0] == '#' || line[0] == ';')
                 continue;
+            if (line.rfind("set ", 0) == 0 || line.rfind("sets ", 0) == 0 || line.rfind("setr ", 0) == 0)
+            {
+                // set <name> <value> (FiveM's convars; quotes around the value are taken off)
+                std::string rest = Trim(line.substr(line.find(' ') + 1));
+                const auto sp = rest.find_first_of(" \t");
+                const std::string k = rest.substr(0, sp);
+                std::string v = sp == std::string::npos ? std::string() : Trim(rest.substr(sp + 1));
+                if (v.size() >= 2 && v.front() == '"' && v.back() == '"')
+                    v = v.substr(1, v.size() - 2);
+                if (!k.empty())
+                    g_convars[k] = v;
+                continue;
+            }
             if (line.rfind("ensure ", 0) == 0 || line.rfind("start ", 0) == 0)
             {
                 const std::string r = Trim(line.substr(line.find(' ') + 1));
@@ -266,13 +305,11 @@ namespace
             else if (k == "public") g_cfg.listed = v == "1" || v == "true" || v == "on" || v == "yes";
             else if (k == "discord_required") g_cfg.discordRequired = v == "1" || v == "true" || v == "on";
             else if (k == "discord_client_id") g_cfg.discordClientId = v;
-            else if (k == "discord_redirect") g_cfg.discordRedirect = v;
-            else if (k == "auth_service") g_cfg.authUrl = v;
-            else if (k == "auth_port") g_cfg.authPort = std::atoi(v.c_str());
+            else if (k == "master_list") g_cfg.masterUrl = v;
+            else if (k == "master") g_cfg.master = v == "1" || v == "true" || v == "on" || v == "yes";
+            else if (k == "master_port") g_cfg.masterPort = std::atoi(v.c_str());
+            // Older keys (the central auth service, gone): ignored.
         }
-        std::ifstream secret(ExeDir() / "discord.secret");
-        std::getline(secret, g_cfg.discordSecret);
-        g_cfg.discordSecret = Trim(g_cfg.discordSecret);
     }
 
     std::string Clean(std::string s, std::size_t max)
@@ -302,16 +339,112 @@ namespace
                 Send(*c, line);
     }
 
+    // A line to every game connection but the player's own.
+    void BroadcastGames(const std::string& line, int except)
+    {
+        std::vector<std::shared_ptr<Client>> all;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            all = g_clients;
+        }
+        for (auto& c : all)
+            if (c->game && c->id != except)
+                Send(*c, line);
+    }
+
     void SendPlayers()
     {
-        std::string line = "PLAYERS";
+        std::string line = "PLAYERS", profiles = "PROFILES";
         {
             std::lock_guard<std::mutex> l(g_lock);
             for (auto& c : g_clients)
                 if (c->joined)
+                {
                     line += "\t" + c->name;
+                    profiles += "\t" + c->name + "|" + c->discordId + "|" + c->discordAvatar;
+                }
         }
         Broadcast(line);
+        Broadcast(profiles);   // for VI-MP's friends (add a player of the lobby) and their pictures
+    }
+
+    std::string RandomHex();
+
+    // A lobby connection that has joined: its id and session token for its game (SESSION).
+    void Joined(Client& c)
+    {
+        c.joined = true;
+        if (!c.id)
+            c.id = ++g_nextId;
+        c.session = RandomHex();
+        Send(c, "WELCOME\t" + g_cfg.name + "\t" + g_cfg.motd);
+        Send(c, "SESSION\t" + c.session + "\t" + std::to_string(c.id));
+    }
+
+    // The resources may refuse a player (playerConnecting); then KICK with their reason.
+    bool Admit(Client& c)
+    {
+        if (!c.id)
+            c.id = ++g_nextId;
+        std::string kick;
+        if (!vimp::script::PlayerConnecting(c.id, c.name, kick))
+        {
+            Send(c, "KICK\t" + (kick.empty() ? std::string("Refused by the server.") : kick));
+            Log(c.name + " from " + c.address + ": refused by a resource (" + kick + ")");
+            return false;
+        }
+        return true;
+    }
+
+    // GAME <token>: the game's own connection takes the identity of the lobby that owns the token.
+    bool AttachGame(Client& c, const std::string& token)
+    {
+        std::vector<std::shared_ptr<Client>> others;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            const auto lobby = std::find_if(g_clients.begin(), g_clients.end(),
+                                            [&](auto& o) { return o->joined && !o->session.empty() && o->session == token; });
+            if (lobby == g_clients.end())
+                return false;
+            // One game per player: an older game connection of the same player is dropped.
+            for (auto& o : g_clients)
+                if (o->game && o->id == (*lobby)->id)
+                    shutdown(o->socket, SD_BOTH);
+            c.id = (*lobby)->id;
+            c.name = (*lobby)->name;
+            c.game = true;
+            for (auto& o : g_clients)
+                if (o->game && o->id != c.id && !o->lastPos.empty())
+                    others.push_back(o);
+        }
+        BOOL noDelay = TRUE;   // small lines 20 times a second: no Nagle delay
+        setsockopt(c.socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+        Send(c, "GAMEOK\t" + std::to_string(c.id));
+        for (auto& o : others)
+            Send(c, "POS\t" + std::to_string(o->id) + "\t" + o->name + "\t" + o->lastPos);
+        return true;
+    }
+
+    // POS from a game: checked (numbers only, a few fields), kept, relayed to the other games.
+    void RelayPos(Client& c, const std::string& arg)
+    {
+        if (arg.size() > 240)
+            return;
+        int fields = 1;
+        for (const char ch : arg)
+        {
+            if (ch == '\t')
+                ++fields;
+            else if (!(std::isdigit(static_cast<unsigned char>(ch)) || ch == '-' || ch == '.' || ch == 'e' || ch == 'E' || ch == '+'))
+                return;
+        }
+        if (fields < 5 || fields > 16)
+            return;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            c.lastPos = arg;
+        }
+        BroadcastGames("POS\t" + std::to_string(c.id) + "\t" + c.name + "\t" + arg, c.id);
     }
 
     int JoinedCount()
@@ -320,7 +453,7 @@ namespace
         return static_cast<int>(std::count_if(g_clients.begin(), g_clients.end(), [](auto& c) { return c->joined; }));
     }
 
-    // --- Discord OAuth2: the code from the player's browser, exchanged here with the secret ---
+    // --- Discord: whose access token a player gave (no secret: Discord says it) ---------------
     std::wstring Wide(const std::string& s)
     {
         if (s.empty())
@@ -382,30 +515,40 @@ namespace
         const auto k = json.find("\"" + key + "\"");
         if (k == std::string::npos)
             return {};
-        const auto q1 = json.find('"', json.find(':', k) + 1);
-        const auto q2 = q1 == std::string::npos ? q1 : json.find('"', q1 + 1);
-        return q2 == std::string::npos ? std::string() : json.substr(q1 + 1, q2 - q1 - 1);
-    }
-
-    // Returns the Discord user (id, name), or an empty id when the code is refused.
-    std::pair<std::string, std::string> DiscordUser(const std::string& code)
-    {
-        const std::string form = "grant_type=authorization_code&code=" + UrlEncode(code) + "&redirect_uri=" + UrlEncode(g_cfg.discordRedirect) +
-                                 "&client_id=" + UrlEncode(g_cfg.discordClientId) + "&client_secret=" + UrlEncode(g_cfg.discordSecret);
-        const std::string token = JsonString(Https(L"POST", L"/api/oauth2/token", form, L"Content-Type: application/x-www-form-urlencoded\r\n"), "access_token");
-        if (token.empty())
+        auto at = json.find(':', k);
+        if (at == std::string::npos)
             return {};
-        const std::string me = Https(L"GET", L"/api/users/@me", "", L"Authorization: Bearer " + Wide(token) + L"\r\n");
-        const std::string name = JsonString(me, "global_name").empty() ? JsonString(me, "username") : JsonString(me, "global_name");
-        return { JsonString(me, "id"), name };
+        ++at;
+        while (at < json.size() && (json[at] == ' ' || json[at] == '\t'))
+            ++at;
+        if (at >= json.size() || json[at] != '"')
+            return {};   // null, a number: not a string
+        const auto end = json.find('"', at + 1);
+        return end == std::string::npos ? std::string() : json.substr(at + 1, end - at - 1);
     }
 
-    bool AuthHost() { return !g_cfg.discordSecret.empty(); }
-    // Whether the auth service answered (checked at start and every minute). Unreachable (no
-    // public service yet, or this PC without discord.secret), players join without Discord and
-    // are told so (NOAUTH), so local and LAN games still work.
-    std::atomic<bool> g_authReachable{ false };
-    bool DiscordOn() { return g_cfg.discordRequired && (AuthHost() || g_authReachable); }
+    struct DiscordUser { std::string id, name, avatar; };
+
+    // The player's access token (VI-MP's Discord app, scope identify) -> who they are; an empty id
+    // when Discord refuses it or it was made for another app.
+    DiscordUser DiscordMe(const std::string& token)
+    {
+        DiscordUser u;
+        if (token.empty() || token.size() > 200 || token.find_first_of("\r\n\t ") != std::string::npos)
+            return u;
+        const std::string me = Https(L"GET", L"/api/oauth2/@me", "", L"Authorization: Bearer " + Wide(token) + L"\r\n");
+        const auto app = me.find("\"application\"");
+        const auto user = me.find("\"user\"");
+        if (app == std::string::npos || user == std::string::npos)
+            return u;
+        if (JsonString(me.substr(app), "id") != g_cfg.discordClientId)
+            return u;
+        const std::string part = me.substr(user);
+        u.id = JsonString(part, "id");
+        u.name = JsonString(part, "global_name").empty() ? JsonString(part, "username") : JsonString(part, "global_name");
+        u.avatar = JsonString(part, "avatar");
+        return u;
+    }
 
     // 16 random bytes as hex (the system's generator).
     std::string RandomHex()
@@ -448,11 +591,11 @@ namespace
         return {};
     }
 
-    // A POST of a form to an http(s) URL; returns the body ("" on failure).
-    std::string Post(const std::string& url, const std::string& form)
+    // An http(s) request; returns the body ("" on failure).
+    std::string HttpRequest(const wchar_t* method, const std::string& url, const std::string& form)
     {
         std::string result;
-        std::wstring wurl = Wide(url + "/verify");
+        std::wstring wurl = Wide(url);
         URL_COMPONENTS u{ sizeof(u) };
         wchar_t host[256] = {}, path[1024] = {};
         u.lpszHostName = host;
@@ -467,7 +610,7 @@ namespace
         WinHttpSetTimeouts(session, 8000, 8000, 8000, 8000);
         if (HINTERNET conn = WinHttpConnect(session, host, u.nPort, 0))
         {
-            if (HINTERNET req = WinHttpOpenRequest(conn, L"POST", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+            if (HINTERNET req = WinHttpOpenRequest(conn, method, path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                    u.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0))
             {
                 if (WinHttpSendRequest(req, L"Content-Type: application/x-www-form-urlencoded\r\n", static_cast<DWORD>(-1), const_cast<char*>(form.data()),
@@ -476,7 +619,7 @@ namespace
                 {
                     char buf[4096];
                     DWORD read = 0;
-                    while (result.size() < 16 * 1024 && WinHttpReadData(req, buf, sizeof(buf), &read) && read)
+                    while (result.size() < 256 * 1024 && WinHttpReadData(req, buf, sizeof(buf), &read) && read)
                         result.append(buf, read);
                 }
                 WinHttpCloseHandle(req);
@@ -487,14 +630,111 @@ namespace
         return result;
     }
 
-    // --- The central auth service (only with discord.secret) ---------------------------------
-    struct Ticket { std::string id, name, nonce; std::time_t until = 0; };
-    std::mutex g_ticketLock;
-    std::map<std::string, Ticket> g_tickets;
+    // --- Bans: bans.txt beside the exe, "<discord id>\t<name>\t<reason>\t<ip>\t<pc 1>\t<pc 2>" per line
+    std::mutex g_banLock;
 
-    // One HTTP request: POST /ticket (code, nonce) -> "OK\t<ticket>\t<name>";
-    // POST /verify (ticket, nonce) -> "OK\t<discord id>\t<name>"; else "FAIL\t<reason>".
-    void AuthRequest(SOCKET s)
+    std::vector<std::vector<std::string>> ReadBans()
+    {
+        std::vector<std::vector<std::string>> out;
+        std::ifstream in(ExeDir() / "bans.txt");
+        for (std::string line; std::getline(in, line);)
+        {
+            line = Trim(line);
+            if (line.empty() || line[0] == '#')
+                continue;
+            std::vector<std::string> f;
+            for (std::size_t from = 0;;)
+            {
+                const auto t = line.find('\t', from);
+                f.push_back(Trim(line.substr(from, t == std::string::npos ? std::string::npos : t - from)));
+                if (t == std::string::npos)
+                    break;
+                from = t + 1;
+            }
+            while (f.size() < 6)
+                f.push_back({});
+            out.push_back(f);
+        }
+        return out;
+    }
+
+    // Banned when any one of the Discord id, the IP address or the PC's hashes is in bans.txt.
+    std::string BanReason(const std::string& discordId, const std::string& ip, const std::string& hw1, const std::string& hw2)
+    {
+        std::lock_guard<std::mutex> l(g_banLock);
+        for (const auto& b : ReadBans())
+        {
+            const bool hit = (!discordId.empty() && b[0] == discordId) || (!ip.empty() && b[3] == ip) || (!hw1.empty() && (b[4] == hw1 || b[5] == hw1)) ||
+                             (!hw2.empty() && (b[4] == hw2 || b[5] == hw2));
+            if (hit)
+                return b[2].empty() ? std::string("Banned from this server.") : "Banned from this server: " + b[2];
+        }
+        return {};
+    }
+
+    // This server's salt for the PC hashes (server.id beside the exe, made once).
+    std::string g_salt;
+    void LoadSalt()
+    {
+        std::ifstream in(ExeDir() / "server.id");
+        std::getline(in, g_salt);
+        g_salt = Trim(g_salt);
+        if (g_salt.size() < 16)
+        {
+            g_salt = RandomHex();
+            std::ofstream(ExeDir() / "server.id", std::ios::trunc) << g_salt << "\n";
+        }
+    }
+
+    void WriteBans(const std::vector<std::vector<std::string>>& bans)
+    {
+        std::ofstream out(ExeDir() / "bans.txt", std::ios::trunc);
+        out << "# Banned players: <discord id> <tab> <name> <tab> <reason> <tab> <ip> <tab> <pc 1> <tab> <pc 2>. Console: ban, unban, bans.\n";
+        for (const auto& b : bans)
+            out << b[0] << '\t' << b[1] << '\t' << b[2] << '\t' << b[3] << '\t' << b[4] << '\t' << b[5] << '\n';
+    }
+
+    // --- The master server list (with "master = 1") ----------------------------------------------
+    struct Listed { std::string address, name, mode, players, maxPlayers, access; std::time_t seen = 0; };
+    std::mutex g_listLock;
+    std::map<std::string, Listed> g_listed;
+
+    // Asks ip:port for its INFO line (the master checks a server answers before listing it).
+    std::string ProbeInfo(const std::string& ip, int port)
+    {
+        addrinfo hints{}, *res = nullptr;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(ip.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res)
+            return {};
+        std::string line;
+        SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        if (s != INVALID_SOCKET)
+        {
+            DWORD timeout = 4000;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+            setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+            if (connect(s, res->ai_addr, static_cast<int>(res->ai_addrlen)) == 0)
+            {
+                send(s, "INFO\n", 5, 0);
+                char chunk[1024];
+                for (int n; line.find('\n') == std::string::npos && line.size() < 8192 && (n = recv(s, chunk, sizeof(chunk), 0)) > 0;)
+                    line.append(chunk, n);
+            }
+            closesocket(s);
+        }
+        freeaddrinfo(res);
+        if (const auto nl = line.find('\n'); nl != std::string::npos)
+            line.erase(nl);
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        return line.rfind("INFO\t", 0) == 0 ? line : std::string();
+    }
+
+    // One HTTP request: POST /heartbeat (port) -> "OK" when the server answers INFO;
+    // GET /list -> one line per server seen in the last 3 minutes:
+    // "S\t<address>\t<name>\t<mode>\t<players>\t<max>\t<open|password>".
+    void MasterRequest(SOCKET s, std::string peer)
     {
         DWORD timeout = 10000;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
@@ -507,7 +747,7 @@ namespace
             if (n <= 0)
                 break;
             req.append(chunk, n);
-            if (req.size() > 32 * 1024)
+            if (req.size() > 16 * 1024)
                 break;
             if (headEnd == std::string::npos && (headEnd = req.find("\r\n\r\n")) != std::string::npos)
             {
@@ -524,34 +764,48 @@ namespace
         {
             const std::string first = req.substr(0, req.find("\r\n"));
             const std::string body = req.substr(headEnd + 4);
-            std::time_t now = std::time(nullptr);
-            if (first.rfind("POST /ticket ", 0) == 0)
+            const std::time_t now = std::time(nullptr);
+            if (first.rfind("POST /heartbeat ", 0) == 0)
             {
-                const std::string nonce = FormValue(body, "nonce");
-                const auto [id, name] = DiscordUser(FormValue(body, "code"));
-                if (id.empty() || nonce.empty())
-                    answer = "FAIL\tDiscord refused the sign-in";
+                const int port = std::atoi(FormValue(body, "port").c_str());
+                const std::string info = port > 0 && port < 65536 ? ProbeInfo(peer, port) : std::string();
+                if (info.empty())
+                    answer = "FAIL\tyour server does not answer on " + peer + ":" + std::to_string(port) + " (open the port in your router and firewall)";
                 else
                 {
-                    const std::string t = RandomHex() + RandomHex();
-                    std::lock_guard<std::mutex> l(g_ticketLock);
-                    for (auto it = g_tickets.begin(); it != g_tickets.end();)
-                        it = it->second.until < now ? g_tickets.erase(it) : std::next(it);
-                    g_tickets[t] = { id, name, nonce, now + 120 };
-                    answer = "OK\t" + t + "\t" + name;
-                    Log("auth: ticket for Discord " + name + " (" + id + ")");
+                    std::vector<std::string> f;
+                    for (std::size_t from = 0;;)
+                    {
+                        const auto t = info.find('\t', from);
+                        f.push_back(info.substr(from, t == std::string::npos ? std::string::npos : t - from));
+                        if (t == std::string::npos)
+                            break;
+                        from = t + 1;
+                    }
+                    while (f.size() < 6)
+                        f.push_back({});
+                    Listed e{ peer + ":" + std::to_string(port), Clean(f[3], 64), Clean(f[4], 32), f[1], f[2], f[5] == "password" ? "password" : "open", now };
+                    std::lock_guard<std::mutex> l(g_listLock);
+                    if (!g_listed.count(e.address))
+                        Log("master list: " + e.name + " (" + e.address + ") is listed");
+                    g_listed[e.address] = e;
+                    answer = "OK";
                 }
             }
-            else if (first.rfind("POST /verify ", 0) == 0)
+            else if (first.rfind("GET /list", 0) == 0 || first.rfind("POST /list", 0) == 0)
             {
-                std::lock_guard<std::mutex> l(g_ticketLock);
-                const auto it = g_tickets.find(FormValue(body, "ticket"));
-                if (it == g_tickets.end() || it->second.until < now || it->second.nonce != FormValue(body, "nonce"))
-                    answer = "FAIL\tunknown or expired ticket";
-                else
+                answer = "OK\n";
+                std::lock_guard<std::mutex> l(g_listLock);
+                for (auto it = g_listed.begin(); it != g_listed.end();)
                 {
-                    answer = "OK\t" + it->second.id + "\t" + it->second.name;
-                    g_tickets.erase(it);   // single use
+                    if (now - it->second.seen > 180)
+                    {
+                        it = g_listed.erase(it);
+                        continue;
+                    }
+                    const Listed& e = it->second;
+                    answer += "S\t" + e.address + "\t" + e.name + "\t" + e.mode + "\t" + e.players + "\t" + e.maxPlayers + "\t" + e.access + "\n";
+                    ++it;
                 }
             }
         }
@@ -561,25 +815,288 @@ namespace
         closesocket(s);
     }
 
-    void AuthService()
+    void MasterService()
     {
         SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         sockaddr_in a{};
         a.sin_family = AF_INET;
-        a.sin_port = htons(static_cast<u_short>(g_cfg.authPort));
+        a.sin_port = htons(static_cast<u_short>(g_cfg.masterPort));
         a.sin_addr.s_addr = INADDR_ANY;
-        if (l == INVALID_SOCKET || bind(l, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || listen(l, 16) != 0)
+        if (l == INVALID_SOCKET || bind(l, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || listen(l, 32) != 0)
         {
-            Log("auth service: could not listen on TCP " + std::to_string(g_cfg.authPort));
+            Log("master list: could not listen on TCP " + std::to_string(g_cfg.masterPort));
             return;
         }
-        Log("central auth service (discord.secret found) on TCP " + std::to_string(g_cfg.authPort));
+        Log("master server list on TCP " + std::to_string(g_cfg.masterPort) + " (GET /list)");
         for (;;)
         {
-            SOCKET s = accept(l, nullptr, nullptr);
-            if (s != INVALID_SOCKET)
-                std::thread(AuthRequest, s).detach();
+            sockaddr_in from{};
+            int len = sizeof(from);
+            SOCKET s = accept(l, reinterpret_cast<sockaddr*>(&from), &len);
+            if (s == INVALID_SOCKET)
+                continue;
+            char ip[64] = {};
+            inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+            std::thread(MasterRequest, s, std::string(ip)).detach();
         }
+    }
+
+    // --- Resources: what the scripts may ask of the server --------------------------------
+    std::shared_ptr<Client> FindPlayer(int id, bool game = false)
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        for (auto& c : g_clients)
+            if (c->id == id && c->game == game && (game || !c->name.empty()))
+                return c;
+        return nullptr;
+    }
+
+    std::string OneLine(std::string s)
+    {
+        for (char& ch : s)
+            if (ch == '\t' || ch == '\n' || ch == '\r')
+                ch = ' ';
+        return s;
+    }
+
+    void ConsoleCommand(const std::string& line);
+
+    struct ServerHost : vimp::script::Host
+    {
+        std::vector<int> Players() override
+        {
+            std::vector<int> ids;
+            std::lock_guard<std::mutex> l(g_lock);
+            for (auto& c : g_clients)
+                if (c->joined && !c->game)
+                    ids.push_back(c->id);
+            std::sort(ids.begin(), ids.end());
+            return ids;
+        }
+        std::string PlayerName(int id) override
+        {
+            const auto c = FindPlayer(id);
+            return c ? c->name : std::string();
+        }
+        std::vector<std::string> PlayerIdentifiers(int id) override
+        {
+            std::vector<std::string> out;
+            if (const auto c = FindPlayer(id))
+            {
+                if (!c->discordId.empty())
+                    out.push_back("discord:" + c->discordId);
+                out.push_back("ip:" + c->address);
+            }
+            return out;
+        }
+        std::string PlayerEndpoint(int id) override
+        {
+            const auto c = FindPlayer(id);
+            return c ? c->address : std::string();
+        }
+        bool PlayerPosition(int id, float& x, float& y, float& z) override
+        {
+            const auto g = FindPlayer(id, true);
+            if (!g)
+                return false;
+            std::string pos;
+            {
+                std::lock_guard<std::mutex> l(g_lock);
+                pos = g->lastPos;
+            }
+            return sscanf_s(pos.c_str(), "%f\t%f\t%f", &x, &y, &z) == 3;
+        }
+        void DropPlayer(int id, const std::string& reason) override
+        {
+            if (const auto c = FindPlayer(id))
+            {
+                c->dropReason = OneLine(reason);
+                Send(*c, "KICK\t" + c->dropReason);
+                shutdown(c->socket, SD_BOTH);
+            }
+        }
+        void ClientEvent(int target, const std::string& name, const std::string& argsJson) override
+        {
+            // Lobby clients ignore events they do not know (they show CHAT lines, sent by Chat()).
+            const std::string line = "EVENT\t" + OneLine(name) + "\t" + OneLine(argsJson);
+            if (target < 0)
+                Broadcast(line);
+            else if (const auto c = FindPlayer(target))
+                Send(*c, line);
+        }
+        void Chat(int target, const std::string& author, const std::string& text) override
+        {
+            const std::string line = "CHAT\t" + Clean(OneLine(author), 48) + "\t" + Clean(OneLine(text), 400);
+            if (target < 0)
+                Broadcast(line);
+            else if (const auto c = FindPlayer(target))
+                Send(*c, line);
+            else if (target == 0)
+                Log("[chat to console] " + author + ": " + text);
+        }
+        void Log(const std::string& line) override { ::Log(line); }
+        std::string Convar(const std::string& name, const std::string& fallback) override
+        {
+            if (const auto it = g_convars.find(name); it != g_convars.end())
+                return it->second;
+            if (name == "sv_hostname") return g_cfg.name;
+            if (name == "sv_maxclients" || name == "sv_maxClients") return std::to_string(g_cfg.maxPlayers);
+            if (name == "sv_projectDesc") return g_cfg.motd;
+            if (name == "gametype") return g_cfg.mode;
+            return fallback;
+        }
+        void Console(const std::string& line) override { ConsoleCommand(line); }
+    } g_host;
+
+    // "/<command> ..." typed by a player in the chat.
+    void PlayerCommand(Client& c, const std::string& line)
+    {
+        std::string name = line.substr(0, line.find(' '));
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        Log("[command] " + c.name + ": /" + line);
+        if (vimp::script::Command(c.id, line))
+            return;
+        if (name == "help")
+        {
+            std::string list;
+            for (const std::string& cmd : vimp::script::Commands())
+                if (cmd.find(' ') == std::string::npos)
+                    list += (list.empty() ? "/" : ", /") + cmd;
+            Send(c, "CHAT\t*\t" + (list.empty() ? std::string("No commands on this server.") : "Commands: " + list));
+            return;
+        }
+        Send(c, "CHAT\t*\tUnknown command /" + name + " (type /help).");
+    }
+
+    // The server's console (and ExecuteCommand from a resource): its own commands, then the resources'.
+    void ConsoleCommand(const std::string& raw)
+    {
+        const std::string line = Trim(raw);
+        if (line.empty())
+            return;
+        std::string cmd = line.substr(0, line.find(' '));
+        std::transform(cmd.begin(), cmd.end(), cmd.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        const std::string arg = line.size() > cmd.size() ? Trim(line.substr(cmd.size())) : std::string();
+        if (cmd == "help")
+        {
+            Log("console: help, status, say <text>, kick <id> [reason], ban <id | discord id> [reason], unban <discord id | ip>, bans, start | stop | restart | ensure <resource>, resources, refresh, quit");
+            std::string list;
+            for (const std::string& c : vimp::script::Commands())
+                list += (list.empty() ? "" : ", ") + c;
+            if (!list.empty())
+                Log("resource commands: " + list);
+        }
+        else if (cmd == "status")
+        {
+            const auto ids = g_host.Players();
+            Log(std::to_string(ids.size()) + "/" + std::to_string(g_cfg.maxPlayers) + " players on \"" + g_cfg.name + "\" (TCP " + std::to_string(g_cfg.port) + ")");
+            for (const int id : ids)
+                Log("  [" + std::to_string(id) + "] " + g_host.PlayerName(id) + "  " + g_host.PlayerEndpoint(id) + (FindPlayer(id, true) ? "  in game" : "  in the lobby"));
+        }
+        else if (cmd == "ban" && !arg.empty())
+        {
+            // ban <player id | discord id> [reason]
+            const std::string who = arg.substr(0, arg.find(' '));
+            const std::string reason = arg.size() > who.size() ? Trim(arg.substr(who.size())) : std::string();
+            std::string discordId = who, name, ip, hw1, hw2;
+            const auto c = who.size() < 10 ? FindPlayer(std::atoi(who.c_str())) : nullptr;
+            if (c)
+            {
+                discordId = c->discordId;
+                name = c->name;
+                ip = c->address;
+                hw1 = c->hw1;
+                hw2 = c->hw2;
+            }
+            else if (who.find_first_not_of("0123456789") != std::string::npos)
+                discordId.clear();
+            if (discordId.empty() && ip.empty())
+                Log("ban: " + who + " is not a player id (see status) or a Discord id");
+            else
+            {
+                {
+                    std::lock_guard<std::mutex> l(g_banLock);
+                    auto bans = ReadBans();
+                    if (!discordId.empty())
+                        bans.erase(std::remove_if(bans.begin(), bans.end(), [&](auto& b) { return b[0] == discordId; }), bans.end());
+                    bans.push_back({ discordId, name, OneLine(reason), ip, hw1, hw2 });
+                    WriteBans(bans);
+                }
+                Log("banned " + (name.empty() ? discordId : name) + ": Discord " + (discordId.empty() ? "-" : discordId) + ", IP " + (ip.empty() ? "-" : ip) +
+                    ", PC " + (hw1.empty() && hw2.empty() ? "-" : "yes"));
+                std::vector<std::shared_ptr<Client>> hit;
+                {
+                    std::lock_guard<std::mutex> l(g_lock);
+                    for (auto& o : g_clients)
+                        if (!o->game && ((!discordId.empty() && o->discordId == discordId) || (!ip.empty() && o->address == ip) ||
+                                         (!hw1.empty() && o->hw1 == hw1) || (!hw2.empty() && o->hw2 == hw2)))
+                            hit.push_back(o);
+                }
+                for (auto& o : hit)   // (and the same PC / IP under another account)
+                    g_host.DropPlayer(o->id, reason.empty() ? "Banned from this server." : "Banned from this server: " + reason);
+            }
+        }
+        else if (cmd == "unban" && !arg.empty())
+        {
+            std::lock_guard<std::mutex> l(g_banLock);
+            auto bans = ReadBans();
+            const auto before = bans.size();
+            // unban <discord id | ip>: every line with it goes (its IP and PC with it).
+            bans.erase(std::remove_if(bans.begin(), bans.end(), [&](auto& b) { return b[0] == arg || b[3] == arg; }), bans.end());
+            WriteBans(bans);
+            Log(bans.size() < before ? "unbanned " + arg : "unban: " + arg + " is not banned");
+        }
+        else if (cmd == "bans")
+        {
+            std::lock_guard<std::mutex> l(g_banLock);
+            const auto bans = ReadBans();
+            Log(std::to_string(bans.size()) + " banned");
+            for (const auto& b : bans)
+                Log("  " + (b[0].empty() ? std::string("-") : b[0]) + "  " + b[1] + "  IP " + (b[3].empty() ? std::string("-") : b[3]) + (b[2].empty() ? "" : "  (" + b[2] + ")"));
+        }
+        else if (cmd == "say" && !arg.empty())
+            Broadcast("CHAT\tConsole\t" + Clean(arg, 200));
+        else if (cmd == "kick" && !arg.empty())
+        {
+            const int id = std::atoi(arg.c_str());
+            const auto sp = arg.find(' ');
+            if (!FindPlayer(id))
+                Log("kick: no player " + arg.substr(0, sp));
+            else
+                g_host.DropPlayer(id, sp == std::string::npos ? "Kicked by the server." : Trim(arg.substr(sp + 1)));
+        }
+        else if ((cmd == "start" || cmd == "ensure") && !arg.empty())
+        {
+            if (cmd == "ensure")
+                vimp::script::Restart(arg);
+            else
+                vimp::script::Start(arg);
+        }
+        else if (cmd == "stop" && !arg.empty())
+        {
+            if (!vimp::script::Stop(arg))
+                Log("stop: " + arg + " is not running");
+        }
+        else if (cmd == "restart" && !arg.empty())
+            vimp::script::Restart(arg);
+        else if (cmd == "resources" || cmd == "refresh")
+        {
+            std::string running, available;
+            for (const auto& r : vimp::script::Running())
+                running += (running.empty() ? "" : ", ") + r;
+            for (const auto& r : vimp::script::Available())
+                available += (available.empty() ? "" : ", ") + r;
+            Log("resources running: " + (running.empty() ? std::string("none") : running));
+            Log("resources in the folder: " + (available.empty() ? std::string("none") : available));
+        }
+        else if (cmd == "quit" || cmd == "exit")
+        {
+            Log("stopping the server");
+            vimp::script::Shutdown();
+            std::exit(0);
+        }
+        else if (!vimp::script::Command(0, line))
+            Log("unknown command: " + cmd + " (type help)");
     }
 
     // --- One client ---------------------------------------------------------------------
@@ -609,9 +1126,34 @@ namespace
                 {
                     // A hidden server (public = 0) does not show in server lists.
                     if (g_cfg.listed)
+                    {
+                        std::string ids;
+                        {
+                            std::lock_guard<std::mutex> l(g_lock);
+                            for (auto& o : g_clients)
+                                if (o->joined && !o->discordId.empty())
+                                    ids += (ids.empty() ? "" : ",") + o->discordId;
+                        }
                         Send(*c, "INFO\t" + std::to_string(JoinedCount()) + "\t" + std::to_string(g_cfg.maxPlayers) + "\t" + g_cfg.name + "\t" + g_cfg.mode +
-                                     "\t" + (g_cfg.password.empty() ? "open" : "password"));
+                                     "\t" + (g_cfg.password.empty() ? "open" : "password") + "\t" + ids);
+                    }
                     goto done;
+                }
+                if (cmd == "GAME" && !helloed && !c->game)
+                {
+                    helloed = true;
+                    if (!AttachGame(*c, Trim(arg)))
+                    {
+                        Send(*c, "GAMEFAIL\tUnknown session: join the server from VI-MP first.");
+                        goto done;
+                    }
+                    Log(c->name + ": game connected from " + c->address);
+                    continue;
+                }
+                if (cmd == "POS" && c->game)
+                {
+                    RelayPos(*c, arg);
+                    continue;
                 }
                 if (cmd == "HELLO" && !helloed)
                 {
@@ -640,47 +1182,69 @@ namespace
                         Send(*c, "KICK\tThe server is full.");
                         goto done;
                     }
-                    if (g_cfg.discordRequired && !DiscordOn())
-                        Send(*c, "NOAUTH");
-                    if (DiscordOn())
+                    if (const std::string banned = BanReason("", c->address, "", ""); !banned.empty())
                     {
-                        c->nonce = RandomHex();
-                        Send(*c, "NEEDAUTH\t" + g_cfg.discordClientId + "\t" + g_cfg.discordRedirect + "\t" + g_cfg.authUrl + "\t" + c->nonce);
+                        Send(*c, "KICK\t" + banned);
+                        Log(c->name + " from " + c->address + ": banned (IP)");
+                        goto done;
                     }
+                    if (g_cfg.discordRequired)
+                        Send(*c, "NEEDDISCORD\t" + g_salt);   // VI-MP answers HWID, then the player's Discord access token
                     else
                     {
-                        c->joined = true;
-                        Send(*c, "WELCOME\t" + g_cfg.name + "\t" + g_cfg.motd);
+                        if (!Admit(*c))
+                            goto done;
+                        Joined(*c);
                         Log(c->name + " joined from " + c->address);
                         Broadcast("CHAT\t*\t" + c->name + " joined.");
                         SendPlayers();
+                        vimp::script::PlayerJoining(c->id);
                     }
                 }
-                else if (cmd == "AUTH" && helloed && !c->joined && DiscordOn())
+                else if (cmd == "HWID" && helloed && !c->joined)
                 {
-                    // The ticket checked with the central auth service (single use, for our nonce).
-                    const std::string r = Post(g_cfg.authUrl, "ticket=" + UrlEncode(Trim(arg)) + "&nonce=" + UrlEncode(c->nonce));
-                    if (r.rfind("OK\t", 0) != 0)
+                    const auto sep = arg.find('\t');
+                    auto hex = [](std::string h) {
+                        h = Trim(h);
+                        return h.size() == 64 && h.find_first_not_of("0123456789abcdef") == std::string::npos ? h : std::string();
+                    };
+                    c->hw1 = hex(arg.substr(0, sep));
+                    c->hw2 = sep == std::string::npos ? std::string() : hex(arg.substr(sep + 1));
+                }
+                else if (cmd == "DISCORD" && helloed && !c->joined && c->discordId.empty())
+                {
+                    // Discord says whose token it is (for VI-MP's app only).
+                    const DiscordUser u = DiscordMe(Trim(arg));
+                    if (u.id.empty())
                     {
-                        Send(*c, "AUTHFAIL\tDiscord sign-in failed, try again.");
-                        Log(c->name + " from " + c->address + ": ticket refused (" + (r.empty() ? "auth service unreachable" : r) + ")");
-                        continue;
+                        Send(*c, "KICK\tDiscord sign-in refused: restart VI-MP to sign in again.");
+                        Log(c->name + " from " + c->address + ": Discord token refused");
+                        goto done;
                     }
-                    const auto sep = r.find('\t', 3);
-                    const std::string id = r.substr(3, sep - 3), name = sep == std::string::npos ? std::string() : r.substr(sep + 1);
-                    c->discordId = id;
-                    c->discordName = name;
-                    c->joined = true;
-                    Send(*c, "AUTHOK\t" + name);
-                    Send(*c, "WELCOME\t" + g_cfg.name + "\t" + g_cfg.motd);
-                    Log(c->name + " joined from " + c->address + " (Discord " + name + ", " + id + ")");
+                    if (const std::string banned = BanReason(u.id, c->address, c->hw1, c->hw2); !banned.empty())
+                    {
+                        Send(*c, "KICK\t" + banned);
+                        Log(c->name + " from " + c->address + ": banned (Discord " + u.name + ", " + u.id + ")");
+                        goto done;
+                    }
+                    c->discordId = u.id;
+                    c->discordName = Clean(u.name, 48);
+                    c->discordAvatar = Clean(u.avatar, 64);
+                    Send(*c, "AUTHOK\t" + c->discordName);
+                    if (!Admit(*c))
+                        goto done;
+                    Joined(*c);
+                    Log(c->name + " joined from " + c->address + " (Discord " + c->discordName + ", " + c->discordId + ")");
                     Broadcast("CHAT\t*\t" + c->name + " joined.");
                     SendPlayers();
+                    vimp::script::PlayerJoining(c->id);
                 }
                 else if (cmd == "CHAT" && c->joined)
                 {
                     const std::string text = Clean(arg, 200);
-                    if (!text.empty())
+                    if (text.size() > 1 && text[0] == '/')
+                        PlayerCommand(*c, text.substr(1));
+                    else if (!text.empty() && vimp::script::ChatMessage(c->id, c->name, text))
                     {
                         Log("[chat] " + c->name + ": " + text);
                         Broadcast("CHAT\t" + c->name + "\t" + text);
@@ -695,13 +1259,35 @@ namespace
     done:
         closesocket(c->socket);
         const bool was = c->joined;
+        // The resources hear of it while the player is still known (GetPlayerName in playerDropped).
+        if (was)
+            vimp::script::PlayerDropped(c->id, c->dropReason.empty() ? "Disconnected." : c->dropReason);
         {
             std::lock_guard<std::mutex> l(g_lock);
             g_clients.erase(std::remove(g_clients.begin(), g_clients.end(), c), g_clients.end());
+            // A player who leaves the lobby leaves the game too.
+            if (was)
+                for (auto& o : g_clients)
+                    if (o->game && o->id == c->id)
+                        shutdown(o->socket, SD_BOTH);
+        }
+        if (c->game)
+        {
+            // Unless a newer game connection of the same player is already there.
+            bool replaced = false;
+            {
+                std::lock_guard<std::mutex> l(g_lock);
+                replaced = std::any_of(g_clients.begin(), g_clients.end(), [&](auto& o) { return o->game && o->id == c->id; });
+            }
+            if (!replaced)
+            {
+                Log(c->name + ": game disconnected");
+                BroadcastGames("GONE\t" + std::to_string(c->id), c->id);
+            }
         }
         if (was)
         {
-            Log(c->name + " left");
+            Log(c->name + " left" + (c->dropReason.empty() ? "" : " (" + c->dropReason + ")"));
             Broadcast("CHAT\t*\t" + c->name + " left.");
             SendPlayers();
         }
@@ -716,6 +1302,7 @@ int main(int argc, char** argv)
     // The setup questions only in a console someone types in (not when VI-MP hosts it hidden).
     DWORD consoleMode = 0;
     bool wizard = GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &consoleMode) != 0;
+    const bool typing = wizard;   // someone can type commands in this console
     int port = 0;
     for (int i = 1; i < argc; ++i)
         if (std::string(argv[i]) == "--port" && i + 1 < argc)
@@ -738,6 +1325,23 @@ int main(int argc, char** argv)
     }
     if (!g_cfg.resources.empty())
         Log("resources: " + loaded);
+    // Resources (Lua): started in the order of the ensure lines, then their threads every 50 ms.
+    vimp::script::Init(&g_host, ExeDir() / "resources");
+    for (const auto& r : g_cfg.resources)
+        vimp::script::Start(r);
+    std::thread([] {
+        for (;;)
+        {
+            vimp::script::Tick();
+            Sleep(50);
+        }
+    }).detach();
+    // Console commands (only when someone can type: not when VI-MP hosts the server hidden).
+    if (typing)
+        std::thread([] {
+            for (std::string line; std::getline(std::cin, line);)
+                ConsoleCommand(line);
+        }).detach();
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
     SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -752,18 +1356,23 @@ int main(int argc, char** argv)
     }
     Log("VI-MP server \"" + g_cfg.name + "\" listening on TCP " + std::to_string(g_cfg.port) + ", " + std::to_string(g_cfg.maxPlayers) +
         " players max, " + (g_cfg.password.empty() ? "no password" : "password set") + ", " + (g_cfg.listed ? "listed" : "hidden") +
-        ", Discord sign-in " + (!g_cfg.discordRequired ? std::string("off") : AuthHost() ? "required (this server is the auth service)" : "required when the auth service " + g_cfg.authUrl + " answers"));
-    if (AuthHost())
-        std::thread(AuthService).detach();
-    else if (g_cfg.discordRequired)
+        ", Discord sign-in " + (g_cfg.discordRequired ? "required" : "off"));
+    LoadSalt();
+    if (g_cfg.master)
+        std::thread(MasterService).detach();
+    // In the server list: every minute, "I am here" to the master list (which checks we answer).
+    if (g_cfg.listed && !local && !g_cfg.masterUrl.empty())
         std::thread([] {
-            for (bool first = true;; first = false)
+            std::string last = "-";
+            for (;;)
             {
-                // Any answer from /verify (even FAIL) means the service is there.
-                const bool up = !Post(g_cfg.authUrl, "ticket=probe&nonce=probe").empty();
-                if (first || up != g_authReachable)
-                    Log(std::string("auth service ") + g_cfg.authUrl + (up ? " reachable: Discord sign-in required" : " unreachable: players join without Discord sign-in"));
-                g_authReachable = up;
+                const std::string r = HttpRequest(L"POST", g_cfg.masterUrl + "/heartbeat", "port=" + std::to_string(g_cfg.port));
+                const std::string state = r.rfind("OK", 0) == 0 ? "in the server list (" + g_cfg.masterUrl + ")"
+                                        : r.empty() ? "master list " + g_cfg.masterUrl + " unreachable: not in the server list"
+                                                    : "not in the server list: " + r.substr(r.find('\t') + 1);
+                if (state != last)
+                    Log(state);
+                last = state;
                 Sleep(60000);
             }
         }).detach();
