@@ -1,0 +1,41 @@
+# ==========================================================================
+#  VI-MP dedicated server - server.cfg
+#  Read at every start of "Launch Server.exe". Edit it with any text editor,
+#  then restart the server. Lines starting with # are comments.
+#  Delete this file to run the setup questions again.
+# ==========================================================================
+
+# The name shown in the server list and to players who join.
+name = VI-MP server
+
+# The message shown to players when they join.
+motd = Welcome!
+
+# The game mode shown in the server list.
+mode = Free roam
+
+# The TCP port players connect to (default 30120). Open/forward it in your
+# router and firewall so friends can join over the Internet.
+port = 30120
+
+# How many players may be connected at once.
+max_players = 32
+
+# A password players must give to join (address written password@ip:port).
+# Leave empty for no password.
+password = 
+
+# 1: the server answers server-list queries (it shows in the list).
+# 0: hidden; players join only by typing its address.
+public = 1
+
+# Resources (mods, scripts) to load, one "ensure <folder>" per line.
+# Each is a folder in the resources folder beside Launch Server.exe.
+
+# Discord sign-in (like FiveM): 1 = every player links their Discord account.
+# The Discord application's client SECRET is NOT written here: put it alone
+# on one line in the file discord.secret beside Launch Server.exe. Never
+# share that file or put it on GitHub. Without it, Discord sign-in is off.
+discord_required = 1
+discord_client_id = 1580396550281240709
+discord_redirect = http://127.0.0.1:53134/callback
