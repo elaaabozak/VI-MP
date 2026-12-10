@@ -1,4 +1,5 @@
-<img width="1519" height="855" alt="Screenshot 2026-12-10 114910" src="https://github.com/user-attachments/assets/eb86fbe4-f112-4be7-a2a4-49d977aae706" />
+<img width="2559" height="1439" alt="Screenshot 2026-12-10 193511" src="https://github.com/user-attachments/assets/f4cecb67-afe5-46e3-9786-7eba5c79ed90" />
+
 
 
 # VI-MP
