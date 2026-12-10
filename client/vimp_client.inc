@@ -336,7 +336,10 @@
             }
         }
         const std::wstring url = L"https://discord.com/oauth2/authorize?client_id=" + clientId + L"&response_type=code&scope=identify&redirect_uri=" + encoded;
-        ShellExecuteW(g_main, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        // Full screen, VI-MP steps aside (minimized) so the browser shows; it comes back after.
+        if (g_full)
+            ShowWindow(g_main, SW_MINIMIZE);
+        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         g_netStatus = T(L"Sign in with Discord in your browser...", L"Connecte-toi avec Discord dans ton navigateur...");
         static SOCKET s_listener;
         s_listener = listener;
