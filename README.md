@@ -1,3 +1,5 @@
+<img width="1205" height="600" alt="Screenshot 2026-12-11 012623" src="https://github.com/user-attachments/assets/1508dc4f-4a6b-4a58-be1a-66da587e5951" />
+
 # VI-MP
 
 **Unofficial fan project. Not affiliated with, endorsed by or connected to Rockstar Games or Take-Two Interactive.** No game files here.
@@ -7,6 +9,12 @@ Multiplayer for [VI-AIO](https://github.com/elaaabozak/VI-AIO) (*in testing*). S
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/RwxdJ8BHn7)
 
 [English](#english) · [Français](#français)
+
+<img width="2559" height="1439" alt="Screenshot 2026-12-11 061158" src="https://github.com/user-attachments/assets/5a021a98-cdd6-40b4-8e19-b565019efdc2" />
+<img width="2558" height="1439" alt="Screenshot 2026-12-11 061223" src="https://github.com/user-attachments/assets/257b83f8-f333-49cb-a29c-b456e81c3b2c" />
+<img width="2559" height="1439" alt="Screenshot 2026-12-11 061154" src="https://github.com/user-attachments/assets/6757aaea-945a-4240-bab2-47571d44c772" />
+<img width="2559" height="1439" alt="Screenshot 2026-12-11 061149" src="https://github.com/user-attachments/assets/a68b9ff6-c4a7-4842-8a74-825c3927d11b" />
+<img width="1906" height="1075" alt="Screenshot 2026-12-11 013950" src="https://github.com/user-attachments/assets/8e5ffae3-8b5c-416f-b1d6-91642d90b9f0" />
 
 ## English
 
