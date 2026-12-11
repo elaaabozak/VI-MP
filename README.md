@@ -1,5 +1,6 @@
-<img width="2559" height="1439" alt="Screenshot 2026-12-10 193511" src="https://github.com/user-attachments/assets/f4cecb67-afe5-46e3-9786-7eba5c79ed90" />
 
+
+<img width="1205" height="600" alt="Screenshot 2026-12-11 012623" src="https://github.com/user-attachments/assets/1508dc4f-4a6b-4a58-be1a-66da587e5951" />
 
 
 # VI-MP
@@ -9,6 +10,9 @@
 Multiplayer for [VI-SP](https://github.com/elaaabozak/VI-SP) (*in development*). Source code only: downloads and releases are on the VI-SP repository. Discord: https://discord.gg/RwxdJ8BHn7
 
 [English](#english) · [Français](#français)
+
+<img width="2559" height="1439" alt="Screenshot 2026-12-10 193511" src="https://github.com/user-attachments/assets/f4cecb67-afe5-46e3-9786-7eba5c79ed90" />
+<img width="1906" height="1075" alt="Screenshot 2026-12-11 013950" src="https://github.com/user-attachments/assets/90c57296-9bd6-48fe-8532-9f78e1a92e66" />
 
 ## English
 
