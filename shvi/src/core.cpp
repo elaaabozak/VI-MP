@@ -277,7 +277,13 @@ static Event* g_events; static volatile LONG g_eventCount; static DWORD g_startM
 struct RetStack { int n; RetFrame f[32]; };
 static DWORD g_tls = TLS_OUT_OF_INDEXES;
 
-static void CopyQwords(u64* dst, const u64* src, int n) { __try { for (int i = 0; i < n; ++i) dst[i] = src[i]; } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+// A native's context without its return block (ret null, common at return) is skipped, not read: a caught
+// read of address 0 is still an exception, and VI-SP logs every one (it filled VI-MP.log by the hundred thousand).
+static void CopyQwords(u64* dst, const u64* src, int n)
+{
+    if (!dst || (u64)src < 0x10000) return;
+    __try { for (int i = 0; i < n; ++i) dst[i] = src[i]; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
 
 // Called by the return stub with the stack pointer it was entered with. Returns the real return address.
 static u64 OnNativeReturn(u64 rsp)
@@ -316,7 +322,7 @@ static LONG CALLBACK Veh(EXCEPTION_POINTERS* ep)
             __try {
                 r->caller = *(u64*)c->Rsp;
                 r->argc[s] = ctx->argc;
-                for (int i = 0; i < 6; ++i) r->a[s][i] = ctx->args[i];
+                if ((u64)ctx->args >= 0x10000) for (int i = 0; i < 6; ++i) r->a[s][i] = ctx->args[i];
             } __except (EXCEPTION_EXECUTE_HANDLER) { r->argc[s] = -999; }
             InterlockedIncrement(&r->samples);
             int ev = -1;
@@ -796,7 +802,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
         InitializeCriticalSection(&g_logLock); InitializeCriticalSection(&g_scriptLock);
         GetModuleFileNameW(inst, g_root, MAX_PATH);
         wchar_t* slash = wcsrchr(g_root, L'\\'); if (slash) *slash = 0;
-        swprintf(g_mods, MAX_PATH, L"%s\\mods", g_root); CreateDirectoryW(g_mods, nullptr);
+        // VI-SP (solo) names its own mods folder (Content\\mods); else <folder of this dll>\\mods.
+        if (!GetEnvironmentVariableW(L"VI_SHVI_MODS", g_mods, MAX_PATH) || !*g_mods)
+            swprintf(g_mods, MAX_PATH, L"%s\\mods", g_root);
+        CreateDirectoryW(g_mods, nullptr);
         swprintf(g_dir, MAX_PATH, L"%s\\ScriptHookVI", g_mods); CreateDirectoryW(g_dir, nullptr);
         CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     }

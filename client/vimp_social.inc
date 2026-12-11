@@ -175,6 +175,13 @@ namespace social
     {
         if (!refresh.empty())
             SaveRefresh(refresh);
+        // Back from the browser: VI-MP in front again, as it was.
+        if (g_main && IsIconic(g_main) && !FindGamePid())
+        {
+            ShowWindow(g_main, SW_RESTORE);
+            ApplyMpDisplay(g_main);
+            SetForegroundWindow(g_main);
+        }
         g_client->UpdateToken(discordpp::AuthorizationTokenType::Bearer, access, [](discordpp::ClientResult r) {
             if (r.Successful())
                 g_client->Connect();
@@ -186,6 +193,18 @@ namespace social
     // First link on this PC: Discord's page asks the player once.
     void Authorize()
     {
+        // Never while the game runs (it covers the browser): asked again at the next start of VI-MP.
+        if (FindGamePid())
+        {
+            Log(L"authorize: later (the game is running)");
+            return;
+        }
+        // VI-MP steps aside (full screen, above everything) so that the browser's Discord page shows.
+        if (g_main)
+        {
+            SetWindowPos(g_main, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            ShowWindow(g_main, SW_MINIMIZE);
+        }
         g_state = T(L"Waiting for Discord's page...", L"En attente de la page Discord...");
         auto verifier = std::make_shared<discordpp::AuthorizationCodeVerifier>(g_client->CreateAuthorizationCodeVerifier());
         discordpp::AuthorizationArgs args;

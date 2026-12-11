@@ -234,6 +234,16 @@ namespace
             std::lock_guard<std::mutex> l(g_lock);
             g_adminIn.push_back(f[1]);
         }
+        else if (f[0] == "KICK")
+        {
+            // Kicked or banned by the server: the game closes with the reason (as leaving the server would).
+            const std::string why = f.size() >= 2 && !f[1].empty() ? f[1] : "Kicked by the server.";
+            Log("VI-MP: kicked by the server: %s", why.c_str());
+            g_stop = true;
+            const std::wstring text = L"VI-MP\n\n" + std::wstring(why.begin(), why.end());
+            MessageBoxW(nullptr, text.c_str(), L"VI-MP", MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
         else if (f[0] == "GAMEFAIL")
             Log("VI-MP: the server refused the game: %s", f.size() >= 2 ? f[1].c_str() : "?");
     }
@@ -281,16 +291,28 @@ namespace
     {
         WSADATA wsa{};
         WSAStartup(MAKEWORD(2, 2), &wsa);
-        for (DWORD backoff = 1000; !g_stop; backoff = std::min<DWORD>(backoff * 2, 15000))
+        ULONGLONG lostAt = GetTickCount64();   // since when the server is not there (0: connected)
+        for (DWORD backoff = 1000; !g_stop; backoff = std::min<DWORD>(backoff * 2, 4000))
         {
             SOCKET s = Connect();
             if (s == INVALID_SOCKET)
             {
+                // The server closed (or the network went) for 15 s: the game closes with a message,
+                // as leaving the server would; no one stays alone in a dead session.
+                if (lostAt && GetTickCount64() - lostAt > 15000)
+                {
+                    Log("VI-MP: the server %s is gone, the game closes", g_server.c_str());
+                    g_stop = true;
+                    MessageBoxW(nullptr, L"VI-MP\n\nConnection to the server lost (the server was closed or cannot be reached).\n\nConnexion au serveur perdue (le serveur a été fermé ou est injoignable).",
+                                L"VI-MP", MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+                    TerminateProcess(GetCurrentProcess(), 0);
+                }
                 Log("VI-MP: cannot reach %s, retrying in %lu s", g_server.c_str(), backoff / 1000);
                 Sleep(backoff);
                 continue;
             }
             backoff = 1000;
+            lostAt = 0;
             SendLine(s, "GAME\t" + g_session);
             std::string buffer;
             ULONGLONG sentSeq = 0, nextSend = 0;
@@ -351,6 +373,7 @@ namespace
             if (!g_stop)
             {
                 Log("VI-MP: connection to %s lost, reconnecting", g_server.c_str());
+                lostAt = GetTickCount64();
                 std::lock_guard<std::mutex> l(g_lock);
                 for (auto& [id, r] : g_remotes)
                     r.gone = true;
@@ -879,6 +902,11 @@ namespace
         ULONGLONG nextLog = 0;
         Vector3 last{};
         ULONGLONG lastAt = 0;
+        // The player is in the world (a ped placed for 2 s): VI-SP's loading screen (the server's
+        // picture, kept over the game's own loading) goes when this event is set.
+        HANDLE inWorld = CreateEventW(nullptr, TRUE, FALSE, L"Local\\VI-MP.InWorld");
+        ULONGLONG placedSince = 0;
+        bool worldSaid = false;
         for (;;)
         {
             const ULONGLONG now = GetTickCount64();
@@ -887,6 +915,18 @@ namespace
             if (ped.valid())
             {
                 p = invoke<Vector3>(N(GET_ENTITY_COORDS), ped, false);
+                if (!worldSaid)
+                {
+                    const bool placed = p.x != 0.0f || p.y != 0.0f || p.z != 0.0f;
+                    placedSince = placed ? (placedSince ? placedSince : now) : 0;
+                    if (placedSince && now - placedSince >= 2000)
+                    {
+                        worldSaid = true;
+                        if (inWorld)
+                            SetEvent(inWorld);
+                        Log("VI-MP: in the world (x %.1f y %.1f z %.1f), the loading screen goes", p.x, p.y, p.z);
+                    }
+                }
                 const float heading = N(GET_ENTITY_HEADING) ? invoke<float>(N(GET_ENTITY_HEADING), ped) : 0.0f;
                 // Speed from the last two positions (no GET_ENTITY_SPEED hash yet).
                 float speed = 0;

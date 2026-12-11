@@ -5,19 +5,21 @@
     // --- VI-MP: server browser ----------------------------------------------------------
     struct ServerRow
     {
-        std::wstring name, address, mode;
+        std::wstring name, address, mode, desc, country;   // desc: its line under the name; country: 2 letters (FR...)
         int players = 0, maxPlayers = 0;
         std::atomic<int> ping{ -2 };   // -2 not measured yet, -1 unreachable, else ms
         bool live = false, locked = false;   // live: the server answered INFO (name, players, mode are its own)
         std::string ids;                      // its players' Discord ids (INFO), for friends
         ServerRow() = default;
-        ServerRow(const ServerRow& o) : name(o.name), address(o.address), mode(o.mode), players(o.players), maxPlayers(o.maxPlayers), ping(o.ping.load()),
+        ServerRow(const ServerRow& o) : name(o.name), address(o.address), mode(o.mode), desc(o.desc), country(o.country), players(o.players), maxPlayers(o.maxPlayers), ping(o.ping.load()),
                                         live(o.live), locked(o.locked), ids(o.ids) {}
         ServerRow& operator=(const ServerRow& o)
         {
             name = o.name;
             address = o.address;
             mode = o.mode;
+            desc = o.desc;
+            country = o.country;
             players = o.players;
             maxPlayers = o.maxPlayers;
             ping = o.ping.load();
@@ -28,7 +30,7 @@
         }
     };
     std::vector<ServerRow> g_servers;  // the list shown: the public servers (master list) or the recent ones (servers.json)
-    int g_listTab = 0;                 // 0 public, 1 recent
+    int g_listTab = 0;                 // 0 public, 1 recent, 2 favorites
     int g_masterState = 0;             // public list: 0 loading, 1 received, 2 the master list did not answer
     constexpr UINT kMasterList = WM_APP + 8;
     int g_serverGen = 0;               // bumped by LoadServers: late answers for an older list are dropped
@@ -39,7 +41,7 @@
         std::size_t index = 0;
         int ping = -1, players = 0, maxPlayers = 0;
         bool live = false, locked = false;
-        std::wstring name, mode, address;
+        std::wstring name, mode, address, desc, country;
         std::string ids;
     };
     constexpr UINT kServerInfo = WM_APP + 5;
@@ -51,11 +53,12 @@
     constexpr int kMpButtons = 3;      // Join, Host, Refresh (Settings and Quit are in the side bar)
     int g_mpFocus = 0;                 // 0..n-1 servers, n address, n+1.. buttons
     int g_selected = -1;
-    constexpr int kServerRowH = 44, kMaxServers = 10;
-    RECT g_listTabs[2]{};
+    constexpr int kServerRowH = 54, kMaxServers = 10;
+    RECT g_listTabs[3]{};
+    std::vector<RECT> g_starRects;     // each shown row's favorite star
     SOCKET g_listen = INVALID_SOCKET;
 
-    fs::path ServersJson() { return ExeDirectory() / L"servers.json"; }
+    fs::path ServersJson() { return ConfigFile(L"servers.json"); }
 
     std::string JsonField(const std::string& obj, const char* key)
     {
@@ -113,9 +116,57 @@
         return rows;
     }
 
+    // Favorites: Content\config\favorites.txt, one "address<TAB>name" a line (the star of a row).
+    std::vector<std::pair<std::wstring, std::wstring>> ReadFavorites()
+    {
+        std::vector<std::pair<std::wstring, std::wstring>> out;
+        std::ifstream in(ConfigFile(L"favorites.txt"), std::ios::binary);
+        for (std::string line; std::getline(in, line);)
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            const auto tab = line.find('\t');
+            const std::wstring address = Widen(line.substr(0, tab));
+            if (!address.empty())
+                out.push_back({ address, tab == std::string::npos ? address : Widen(line.substr(tab + 1)) });
+        }
+        return out;
+    }
+    bool IsFavorite(const std::wstring& address)
+    {
+        for (const auto& f : ReadFavorites())
+            if (_wcsicmp(f.first.c_str(), address.c_str()) == 0)
+                return true;
+        return false;
+    }
+    void ToggleFavorite(const ServerRow& row)
+    {
+        auto list = ReadFavorites();
+        const auto it = std::find_if(list.begin(), list.end(), [&](const auto& f) { return _wcsicmp(f.first.c_str(), row.address.c_str()) == 0; });
+        if (it != list.end())
+            list.erase(it);
+        else
+            list.push_back({ row.address, row.name });
+        std::ofstream out(ConfigFile(L"favorites.txt"), std::ios::binary | std::ios::trunc);
+        for (const auto& [address, name] : list)
+            out << Narrow(address) << '\t' << Narrow(name) << "\n";
+    }
+
     void LoadServers()
     {
         ++g_serverGen;
+        if (g_listTab == 2)
+        {
+            g_servers.clear();
+            for (const auto& [address, name] : ReadFavorites())
+            {
+                ServerRow row;
+                row.address = address;
+                row.name = name;
+                g_servers.push_back(row);
+            }
+            return;
+        }
         g_servers = ReadRecents();
     }
 
@@ -270,6 +321,8 @@
                     info.name = Widen(f[3]);
                     info.mode = Widen(f[4]);
                     info.locked = f.size() >= 6 && f[5] == "password";
+                    info.desc = f.size() >= 8 ? Widen(f[7]) : std::wstring();
+                    info.country = f.size() >= 9 ? Widen(f[8]) : std::wstring();
                 }
             }
             closesocket(s);
@@ -347,7 +400,7 @@
     // master list; then each server is asked for its card (INFO: live name, players, ping).
     void RefreshPings()
     {
-        if (g_listTab == 1)
+        if (g_listTab == 1 || g_listTab == 2)
         {
             LoadServers();
             for (std::size_t i = 0; i < g_servers.size(); ++i)
@@ -430,6 +483,11 @@
             row.name = info.name;
         if (!info.mode.empty())
             row.mode = info.mode;
+        row.desc = info.desc;
+        row.country.clear();
+        for (const wchar_t ch : info.country)
+            if (row.country.size() < 2 && std::iswalpha(ch))
+                row.country += static_cast<wchar_t>(std::towupper(ch));
     }
 
     // servers.json written back (the servers joined by address are added to it: the list's history).
@@ -528,6 +586,92 @@
             delete copy;
     }
 
+    // --- A server's password: asked in a small window of its own (the text hidden), then joined with it.
+    struct PasswordAsk { std::wstring server, answer; bool ok = false; };
+
+    LRESULT CALLBACK PasswordProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        auto* ask = reinterpret_cast<PasswordAsk*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        switch (msg)
+        {
+        case WM_CREATE:
+        {
+            ask = static_cast<PasswordAsk*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ask));
+            HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+            HWND label = CreateWindowExW(0, L"STATIC", (T(L"Password of ", L"Mot de passe de ") + ask->server).c_str(), WS_CHILD | WS_VISIBLE, 16, 14, 330, 20,
+                                         hwnd, nullptr, nullptr, nullptr);
+            HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, 16, 40, 330, 26,
+                                        hwnd, reinterpret_cast<HMENU>(100), nullptr, nullptr);
+            HWND ok = CreateWindowExW(0, L"BUTTON", T(L"Join", L"Rejoindre"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 166, 80, 86, 28, hwnd,
+                                      reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+            HWND cancel = CreateWindowExW(0, L"BUTTON", T(L"Cancel", L"Annuler"), WS_CHILD | WS_VISIBLE | WS_TABSTOP, 260, 80, 86, 28, hwnd,
+                                          reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+            for (HWND h : { label, edit, ok, cancel })
+                SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+            SetFocus(edit);
+            return 0;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)
+            {
+                if (LOWORD(wp) == IDOK && ask)
+                {
+                    wchar_t text[128]{};
+                    GetDlgItemTextW(hwnd, 100, text, 128);
+                    ask->answer = text;
+                    ask->ok = !ask->answer.empty();
+                }
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    // Asks the password of `server` (modal over `owner`); empty when cancelled.
+    std::wstring AskPassword(HWND owner, const std::wstring& server)
+    {
+        static bool registered = false;
+        if (!registered)
+        {
+            WNDCLASSW wc{};
+            wc.lpfnWndProc = PasswordProc;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+            wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+            wc.lpszClassName = L"VI-MP password";
+            RegisterClassW(&wc);
+            registered = true;
+        }
+        PasswordAsk ask;
+        ask.server = server;
+        RECT o{};
+        GetWindowRect(owner, &o);
+        const int w = 380, h = 160;
+        HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"VI-MP password", L"VI-MP", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                                    (o.left + o.right - w) / 2, (o.top + o.bottom - h) / 2, w, h, owner, nullptr, GetModuleHandleW(nullptr), &ask);
+        if (!hwnd)
+            return {};
+        ShowWindow(hwnd, SW_SHOW);
+        EnableWindow(owner, FALSE);
+        MSG m;
+        while (IsWindow(hwnd) && GetMessageW(&m, nullptr, 0, 0) > 0)
+        {
+            if (!IsDialogMessageW(hwnd, &m))
+            {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+        return ask.ok ? ask.answer : std::wstring();
+    }
+
     // Connects to host[:port] and reads lines until the server closes (then "CLOSED").
     void NetConnect(const std::wstring& address)
     {
@@ -619,6 +763,7 @@
     // screen's files are here, the game starts by itself.
     std::string g_assetBuf[2];        // image, music: being received (ASSETDATA)
     bool g_assetWait[2] = {};
+    std::size_t g_assetSize[2] = {};   // their sizes (LOADING), for the download's share
     bool g_autoPlay = false;          // set at WELCOME: start the game once ready
 
     std::string FromBase64(const std::wstring& text)
@@ -694,12 +839,14 @@
         g_srvLoading.music = f.size() >= 3 ? Narrow(f[2]) : std::string();
         g_srvLoading.text = f.size() >= 4 ? f[3] : std::wstring();
         g_srvLoading.discord = f.size() >= 5 ? f[4] : std::wstring();
+        for (int k = 0; k < 2; ++k)
+            g_assetSize[k] = f.size() >= static_cast<std::size_t>(6 + k) ? static_cast<std::size_t>(_wtoi64(f[5 + k].c_str())) : 0;
         for (std::string* h : { &g_srvLoading.image, &g_srvLoading.music })
             if (h->find_first_not_of("0123456789abcdef") != std::string::npos || h->size() > 32)
                 h->clear();   // only a hash names a file here
         g_serverCover = {};
         std::error_code ec;
-        fs::create_directories(g_content / L"data" / L"servers", ec);
+        fs::create_directories(ServerCacheDir(), ec);
         g_assetWait[0] = !g_srvLoading.image.empty() && !fs::exists(ServerFile(g_srvLoading.image, L".img"), ec);
         g_assetWait[1] = !g_srvLoading.music.empty() && !fs::exists(ServerFile(g_srvLoading.music, L".mp3"), ec);
         if (!g_srvLoading.image.empty() && !g_assetWait[0])
@@ -715,7 +862,32 @@
                 NetSend(k == 0 ? L"ASSET\timage" : L"ASSET\tmusic");
             }
         if (g_assetWait[0] || g_assetWait[1])
-            g_status = T(L"Downloading the server's loading screen...", L"Téléchargement de l'écran de chargement du serveur...");
+        {
+            g_downloadShare = 0.0f;
+            g_status = T(L"Downloading the server's files...", L"Téléchargement des fichiers du serveur...");
+        }
+    }
+
+    // The download's share and its line ("Downloading the server's files: 42 % (3.1 / 7.4 MB)").
+    void ShowDownload()
+    {
+        std::size_t got = 0, total = 0;
+        for (int k = 0; k < 2; ++k)
+            if (g_assetWait[k] || !g_assetBuf[k].empty())
+            {
+                got += g_assetBuf[k].size();
+                total += std::max(g_assetSize[k], g_assetBuf[k].size());
+            }
+        if (!total || (!g_assetWait[0] && !g_assetWait[1]))
+        {
+            g_downloadShare = -1.0f;
+            return;
+        }
+        g_downloadShare = std::min(1.0f, static_cast<float>(got) / static_cast<float>(total));
+        wchar_t line[160];
+        swprintf(line, 160, T(L"Downloading the server's files: %d %% (%.1f / %.1f MB)", L"Téléchargement des fichiers du serveur : %d %% (%.1f / %.1f Mo)"),
+                 static_cast<int>(g_downloadShare * 100.0f), got / 1048576.0, total / 1048576.0);
+        g_status = line;
     }
 
     // ASSETDATA / ASSETEND: a file of the loading screen arriving.
@@ -730,6 +902,7 @@
         {
             if (g_assetBuf[k].size() < (40u << 20))
                 g_assetBuf[k] += FromBase64(f[2]);
+            ShowDownload();
             return;
         }
         g_assetWait[k] = false;
@@ -743,6 +916,9 @@
         }
         g_assetBuf[k].clear();
         g_assetBuf[k].shrink_to_fit();
+        ShowDownload();
+        if (!g_assetWait[0] && !g_assetWait[1])
+            g_status = T(L"Server's files downloaded.", L"Fichiers du serveur téléchargés.");
     }
 
     void LobbyButton(HWND hwnd, int b);
@@ -1186,7 +1362,7 @@
     };
     std::vector<Friend> g_friends;
 
-    fs::path FriendsJson() { return ExeDirectory() / L"friends.json"; }
+    fs::path FriendsJson() { return ConfigFile(L"friends.json"); }
 
     void SaveFriends()
     {
@@ -1286,7 +1462,207 @@
             g_chat.erase(g_chat.begin());
     }
 
-    int ServerCount() { return static_cast<int>(g_servers.size()); }
+    // --- The server list's filters: hide full / empty / with a password, one country, the order -----
+    struct ServerFilter
+    {
+        bool notFull = false, notEmpty = false, open = false;
+        std::wstring country;   // empty: every country
+        int sort = 0;           // 0 players, 1 ping, 2 name
+    } g_filter;
+    std::vector<int> g_view;   // the rows shown: indexes into g_servers, filtered and sorted
+    constexpr int kFilterChips = 5;
+    RECT g_filterChips[kFilterChips]{};
+
+    void RebuildView()
+    {
+        g_view.clear();
+        for (int i = 0; i < static_cast<int>(g_servers.size()); ++i)
+        {
+            const ServerRow& s = g_servers[i];
+            if (g_filter.notFull && s.maxPlayers > 0 && s.players >= s.maxPlayers)
+                continue;
+            if (g_filter.notEmpty && s.players == 0)
+                continue;
+            if (g_filter.open && s.locked)
+                continue;
+            if (!g_filter.country.empty() && _wcsicmp(s.country.c_str(), g_filter.country.c_str()) != 0)
+                continue;
+            g_view.push_back(i);
+        }
+        std::stable_sort(g_view.begin(), g_view.end(), [](int a, int b)
+        {
+            const ServerRow &x = g_servers[a], &y = g_servers[b];
+            switch (g_filter.sort)
+            {
+            case 1:
+            {
+                const int px = x.ping.load(), py = y.ping.load();
+                return (px < 0 ? INT_MAX : px) < (py < 0 ? INT_MAX : py);
+            }
+            case 2: return _wcsicmp(x.name.c_str(), y.name.c_str()) < 0;
+            default: return x.players > y.players;
+            }
+        });
+    }
+    // The rows shown (the filters applied); Shown(i): the i-th of them.
+    int ServerCount()
+    {
+        RebuildView();
+        return static_cast<int>(g_view.size());
+    }
+    ServerRow& Shown(int i) { return g_servers[g_view[i]]; }
+
+    // The countries of the servers in the list, for the country filter (in the order met).
+    std::vector<std::wstring> ListedCountries()
+    {
+        std::vector<std::wstring> out;
+        for (const ServerRow& s : g_servers)
+            if (!s.country.empty() && std::find(out.begin(), out.end(), s.country) == out.end())
+                out.push_back(s.country);
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    std::wstring ChipText(int c)
+    {
+        switch (c)
+        {
+        case 0: return T(L"Not full", L"Non pleins");
+        case 1: return T(L"Not empty", L"Non vides");
+        case 2: return T(L"No password", L"Sans mot de passe");
+        case 3: return T(L"Country: ", L"Pays : ") + (g_filter.country.empty() ? std::wstring(T(L"all", L"tous")) : g_filter.country);
+        default: return T(L"Sort: ", L"Tri : ") + std::wstring(g_filter.sort == 1 ? L"ping" : g_filter.sort == 2 ? T(L"name", L"nom") : T(L"players", L"joueurs"));
+        }
+    }
+    bool ChipOn(int c)
+    {
+        return c == 0 ? g_filter.notFull : c == 1 ? g_filter.notEmpty : c == 2 ? g_filter.open : c == 3 ? !g_filter.country.empty() : g_filter.sort != 0;
+    }
+    void ChipClick(int c)
+    {
+        if (c == 0)
+            g_filter.notFull = !g_filter.notFull;
+        else if (c == 1)
+            g_filter.notEmpty = !g_filter.notEmpty;
+        else if (c == 2)
+            g_filter.open = !g_filter.open;
+        else if (c == 3)
+        {
+            const std::vector<std::wstring> all = ListedCountries();
+            auto it = std::find(all.begin(), all.end(), g_filter.country);
+            g_filter.country = g_filter.country.empty() ? (all.empty() ? std::wstring() : all.front())
+                             : (it == all.end() || it + 1 == all.end()) ? std::wstring() : *(it + 1);
+        }
+        else
+            g_filter.sort = (g_filter.sort + 1) % 3;
+        g_selected = -1;
+    }
+
+    // A country's flag, drawn (GDI shows no flag emoji): the common ones in their colours, else its code.
+    void DrawFlag(HDC dc, const RECT& r, const std::wstring& code)
+    {
+        struct Flag { const wchar_t* code; bool vertical; COLORREF c[3]; int n; };
+        static const Flag flags[] = {
+            { L"FR", true, { RGB(0, 85, 164), RGB(255, 255, 255), RGB(239, 65, 53) }, 3 },
+            { L"BE", true, { RGB(0, 0, 0), RGB(253, 218, 36), RGB(239, 51, 64) }, 3 },
+            { L"IT", true, { RGB(0, 146, 70), RGB(255, 255, 255), RGB(206, 43, 55) }, 3 },
+            { L"IE", true, { RGB(22, 155, 98), RGB(255, 255, 255), RGB(255, 136, 62) }, 3 },
+            { L"RO", true, { RGB(0, 43, 127), RGB(252, 209, 22), RGB(206, 17, 38) }, 3 },
+            { L"MX", true, { RGB(0, 104, 71), RGB(255, 255, 255), RGB(206, 17, 38) }, 3 },
+            { L"CI", true, { RGB(247, 127, 0), RGB(255, 255, 255), RGB(0, 158, 96) }, 3 },
+            { L"ML", true, { RGB(20, 181, 58), RGB(252, 209, 22), RGB(206, 17, 38) }, 3 },
+            { L"SN", true, { RGB(0, 133, 63), RGB(253, 239, 66), RGB(227, 27, 35) }, 3 },
+            { L"DE", false, { RGB(0, 0, 0), RGB(221, 0, 0), RGB(255, 206, 0) }, 3 },
+            { L"NL", false, { RGB(174, 28, 40), RGB(255, 255, 255), RGB(33, 70, 139) }, 3 },
+            { L"LU", false, { RGB(237, 41, 57), RGB(255, 255, 255), RGB(0, 161, 222) }, 3 },
+            { L"RU", false, { RGB(255, 255, 255), RGB(0, 57, 166), RGB(213, 43, 30) }, 3 },
+            { L"AT", false, { RGB(237, 41, 57), RGB(255, 255, 255), RGB(237, 41, 57) }, 3 },
+            { L"HU", false, { RGB(206, 41, 57), RGB(255, 255, 255), RGB(71, 112, 80) }, 3 },
+            { L"BG", false, { RGB(255, 255, 255), RGB(0, 150, 110), RGB(214, 38, 18) }, 3 },
+            { L"LT", false, { RGB(253, 185, 19), RGB(0, 106, 68), RGB(193, 39, 45) }, 3 },
+            { L"EE", false, { RGB(0, 114, 206), RGB(0, 0, 0), RGB(255, 255, 255) }, 3 },
+            { L"UA", false, { RGB(0, 87, 183), RGB(255, 215, 0), 0 }, 2 },
+            { L"PL", false, { RGB(255, 255, 255), RGB(220, 20, 60), 0 }, 2 },
+            { L"ES", false, { RGB(170, 21, 27), RGB(241, 191, 0), RGB(170, 21, 27) }, 3 },
+            { L"CO", false, { RGB(252, 209, 22), RGB(0, 56, 147), RGB(206, 17, 38) }, 3 },
+            { L"AR", false, { RGB(116, 172, 223), RGB(255, 255, 255), RGB(116, 172, 223) }, 3 },
+        };
+        BoxOutline(dc, r, 0, kWhite, 60, 1);
+        const int w = r.right - r.left, h = r.bottom - r.top;
+        if (code.empty())
+        {
+            // The server did not set its country: a plain white flag.
+            FillBox(dc, r, 0, RGB(245, 245, 245), 255);
+            return;
+        }
+        for (const Flag& f : flags)
+            if (code == f.code)
+            {
+                for (int k = 0; k < f.n; ++k)
+                {
+                    RECT part = f.vertical ? RECT{ r.left + w * k / f.n, r.top, r.left + w * (k + 1) / f.n, r.bottom }
+                                           : RECT{ r.left, r.top + h * k / f.n, r.right, r.top + h * (k + 1) / f.n };
+                    if (!f.vertical && f.n == 3 && (code == L"ES"))   // Spain: the middle band twice as tall
+                        part = k == 0 ? RECT{ r.left, r.top, r.right, r.top + h / 4 } : k == 1 ? RECT{ r.left, r.top + h / 4, r.right, r.bottom - h / 4 } : RECT{ r.left, r.bottom - h / 4, r.right, r.bottom };
+                    FillBox(dc, part, 0, f.c[k], 255);
+                }
+                return;
+            }
+        auto fill = [&](const RECT& x, COLORREF c) { FillBox(dc, x, 0, c, 255); };
+        if (code == L"CH")
+        {
+            fill(r, RGB(218, 41, 28));
+            fill(RECT{ r.left + w / 2 - 2, r.top + 3, r.left + w / 2 + 2, r.bottom - 3 }, RGB(255, 255, 255));
+            fill(RECT{ r.left + w / 2 - 6, r.top + h / 2 - 2, r.left + w / 2 + 6, r.top + h / 2 + 2 }, RGB(255, 255, 255));
+            return;
+        }
+        if (code == L"CA")
+        {
+            fill(r, RGB(255, 255, 255));
+            fill(RECT{ r.left, r.top, r.left + w / 4, r.bottom }, RGB(216, 6, 33));
+            fill(RECT{ r.right - w / 4, r.top, r.right, r.bottom }, RGB(216, 6, 33));
+            fill(RECT{ r.left + w / 2 - 3, r.top + h / 2 - 3, r.left + w / 2 + 3, r.top + h / 2 + 3 }, RGB(216, 6, 33));
+            return;
+        }
+        if (code == L"JP")
+        {
+            fill(r, RGB(255, 255, 255));
+            fill(RECT{ r.left + w / 2 - 4, r.top + h / 2 - 4, r.left + w / 2 + 4, r.top + h / 2 + 4 }, RGB(188, 0, 45));
+            return;
+        }
+        if (code == L"US" || code == L"GB" || code == L"UK")
+        {
+            const bool us = code == L"US";
+            for (int k = 0; k < 7; ++k)
+                fill(RECT{ r.left, r.top + h * k / 7, r.right, r.top + h * (k + 1) / 7 }, us ? (k % 2 ? RGB(255, 255, 255) : RGB(178, 34, 52)) : RGB(1, 33, 105));
+            if (us)
+                fill(RECT{ r.left, r.top, r.left + w * 2 / 5, r.top + h * 4 / 7 }, RGB(60, 59, 110));
+            else
+            {
+                fill(RECT{ r.left, r.top + h / 2 - 3, r.right, r.top + h / 2 + 3 }, RGB(255, 255, 255));
+                fill(RECT{ r.left + w / 2 - 3, r.top, r.left + w / 2 + 3, r.bottom }, RGB(255, 255, 255));
+                fill(RECT{ r.left, r.top + h / 2 - 1, r.right, r.top + h / 2 + 1 }, RGB(200, 16, 46));
+                fill(RECT{ r.left + w / 2 - 1, r.top, r.left + w / 2 + 1, r.bottom }, RGB(200, 16, 46));
+            }
+            return;
+        }
+        if (code == L"MA" || code == L"DZ" || code == L"TN" || code == L"TR" || code == L"PT" || code == L"BR")
+        {
+            const COLORREF base = code == L"BR" ? RGB(0, 156, 59) : code == L"DZ" ? RGB(255, 255, 255) : RGB(193, 39, 45);
+            fill(r, base);
+            if (code == L"DZ")
+                fill(RECT{ r.left, r.top, r.left + w / 2, r.bottom }, RGB(0, 98, 51));
+            if (code == L"PT")
+                fill(RECT{ r.left, r.top, r.left + w * 2 / 5, r.bottom }, RGB(0, 102, 0));
+            const COLORREF mark = code == L"MA" ? RGB(0, 98, 51) : code == L"BR" ? RGB(255, 223, 0) : code == L"PT" ? RGB(255, 204, 0) : code == L"DZ" ? RGB(210, 16, 52) : RGB(255, 255, 255);
+            fill(RECT{ r.left + w / 2 - 3, r.top + h / 2 - 3, r.left + w / 2 + 3, r.top + h / 2 + 3 }, mark);
+            return;
+        }
+        // Unknown: its code in a dark box.
+        FillBox(dc, r, 0, RGB(40, 30, 55), 255);
+        SelectObject(dc, g_font.tiny);
+        PlainText(dc, code, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE, kText);
+    }
     const wchar_t* ButtonText(int b)
     {
         switch (b)
@@ -1305,8 +1681,28 @@
 
     // A player's square: their Discord picture when we have it, else their initial on a colour of
     // their own (the same name, the same colour). id: their Discord id when known.
+    // --- VI-MP: our profile's picture (chosen on this PC, else Discord's) ------------------------
+    Image g_myPicture;
+    fs::path MyPictureFile() { return ConfigFile(L"VI-MP-profile.img"); }
+    void LoadMyPicture()
+    {
+        if (g_myPicture)
+            DeleteObject(g_myPicture.bmp);
+        g_myPicture = {};
+        std::ifstream in(MyPictureFile(), std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (!bytes.empty())
+            g_myPicture = DecodeImageBytes(bytes.data(), bytes.size(), 320);
+    }
+
     void Avatar(HDC dc, const RECT& r, const std::wstring& name, std::string id = {})
     {
+        if (g_myPicture && ((!id.empty() && id == g_discordId) || (id.empty() && name == g_playerName)))
+        {
+            DrawCover(dc, r, g_myPicture);
+            BoxOutline(dc, r, 0, kWhite, 40, 1);
+            return;
+        }
         if (id.empty())
         {
             if (const auto p = g_profiles.find(name); p != g_profiles.end())
@@ -1338,7 +1734,7 @@
         for (const ServerRow& s : g_servers)
             live += s.live ? 1 : 0;
         // The two lists: public (master list) and recent (the servers joined).
-        for (int t = 0; t < 2; ++t)
+        for (int t = 0; t < 3; ++t)
         {
             const RECT& r = g_listTabs[t];
             const bool on = t == g_listTab, hot = PtInRect(&r, g_mouse) != 0;
@@ -1347,46 +1743,79 @@
             else if (hot)
                 BlendRect(dc, RECT{ r.left, r.bottom - 2, r.right, r.bottom }, kWhite, 60);
             SelectObject(dc, g_font.bold);
-            PlainText(dc, t == 0 ? T(L"Public", L"Publics") : T(L"Recent", L"Récents"), r, DT_CENTER | DT_VCENTER | DT_SINGLELINE, on ? kWhite : hot ? kText : kMuted);
+            PlainText(dc, t == 0 ? T(L"Public", L"Publics") : t == 1 ? T(L"Recent", L"Récents") : T(L"Favorites", L"Favoris"), r, DT_CENTER | DT_VCENTER | DT_SINGLELINE, on ? kWhite : hot ? kText : kMuted);
         }
-        Label(dc, std::to_wstring(live) + T(L" online / ", L" en ligne / ") + std::to_wstring(ServerCount()),
-              RECT{ g_serverList.left + 24, g_serverList.top + 16, g_serverList.right - 24, g_serverList.top + 36 }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        // The filters: small chips on the tabs' line (lit when on).
+        for (int c = 0; c < kFilterChips; ++c)
+        {
+            const RECT& r = g_filterChips[c];
+            const bool on = ChipOn(c), hot = PtInRect(&r, g_mouse) != 0;
+            if (on)
+                BoxShape(dc, r, 0, kPink, kPurple, 220, 220, true);
+            else
+                FillBox(dc, r, 0, kWhite, static_cast<BYTE>(hot ? 34 : 16));
+            BoxOutline(dc, r, 0, kWhite, static_cast<BYTE>(on ? 0 : hot ? 90 : 36), 1);
+            SelectObject(dc, g_font.tiny);
+            PlainText(dc, ChipText(c), r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, on || hot ? kWhite : kText);
+        }
         const int cName = g_serverList.left + 34, cPlayers = g_serverList.right - 330, cPing = g_serverList.right - 210, cMode = g_serverList.right - 120;
         const int hy = g_serverList.top + 60;
-        Label(dc, T(L"Server", L"Serveur"), RECT{ cName, hy, cPlayers, hy + 22 });
+        const int shownCount = ServerCount();
+        Label(dc, T(L"Server", L"Serveur") + std::wstring(L"   ") + std::to_wstring(live) + T(L" online / ", L" en ligne / ") + std::to_wstring(g_servers.size()) +
+                      (shownCount != static_cast<int>(g_servers.size()) ? T(L"  (", L"  (") + std::to_wstring(shownCount) + T(L" shown)", L" affichés)") : std::wstring()),
+              RECT{ cName, hy, cPlayers, hy + 22 });
         Label(dc, T(L"Players", L"Joueurs"), RECT{ cPlayers, hy, cPing, hy + 22 });
         Label(dc, L"Ping", RECT{ cPing, hy, cMode, hy + 22 });
         Label(dc, L"Mode", RECT{ cMode, hy, g_serverList.right - 10, hy + 22 });
         Rule(dc, g_serverList.left + 10, g_serverList.right - 10, hy + 26, 26);
-        for (int i = 0; i < ServerCount(); ++i)
+        g_starRects.assign(std::min(shownCount, kMaxServers), RECT{});
+        const auto favorites = ReadFavorites();
+        for (int i = 0; i < shownCount && i < kMaxServers; ++i)
         {
-            const ServerRow& s = g_servers[i];
+            const ServerRow& s = Shown(i);
             const RECT r = ServerRect(i);
             if (r.bottom > g_serverList.bottom - 8)
                 break;
             const float a = g_serverAnim[i].hover;
             const bool chosen = i == g_selected;
+            // The chosen server: a white row with dark text, like the game's menus.
+            const COLORREF ink = chosen ? RGB(30, 18, 40) : kText, quiet = chosen ? RGB(95, 80, 105) : kMuted;
             if (chosen)
-                BoxShape(dc, r, 0, kPink, kPurple, 80, 14);
-            if (a > 0.01f)
-                FillBox(dc, r, 0, kWhite, static_cast<BYTE>(16 * a));
-            if (chosen || a > 0.01f)
-                BoxShape(dc, RECT{ r.left, r.top, r.left + 3, r.bottom }, 0, kPink, kPurple, static_cast<BYTE>(chosen ? 255 : 255 * a), static_cast<BYTE>(chosen ? 255 : 255 * a), true);
+            {
+                const int mid = r.left + (r.right - r.left) * 3 / 5;
+                FillBox(dc, RECT{ r.left, r.top, mid, r.bottom }, 0, RGB(255, 255, 255), 250);
+                BoxShape(dc, RECT{ mid, r.top, r.right, r.bottom }, 0, RGB(255, 255, 255), RGB(225, 210, 235), 250, 235);
+            }
+            else if (a > 0.01f)
+                FillBox(dc, r, 0, kWhite, static_cast<BYTE>(22 * a));
             Rule(dc, r.left, r.right, r.bottom + 2, 14);
-            // A lock before the name of a server with a password (the icon font).
+            // Its country's flag, a lock when it has a password, the name and its line under it.
             int nameLeft = cName;
+            const int my = (r.top + r.bottom) / 2;
+            if (s.live)
+            {
+                DrawFlag(dc, RECT{ cName, my - 8, cName + 24, my + 8 }, s.country);   // no country: a white flag
+                nameLeft += 32;
+            }
             if (s.locked)
             {
                 SelectObject(dc, g_font.icon);
-                PlainText(dc, L"\xE72E", RECT{ cName, r.top, cName + 22, r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, kSoftPink);
+                PlainText(dc, L"\xE72E", RECT{ nameLeft, r.top, nameLeft + 22, r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, kSoftPink);
                 nameLeft += 24;
             }
             SelectObject(dc, g_font.bold);
-            PlainText(dc, s.name, RECT{ nameLeft, r.top, cPlayers - 10, r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, chosen || a > 0.5f ? kWhite : kText);
+            const bool hasDesc = !s.desc.empty();
+            PlainText(dc, s.name, RECT{ nameLeft, r.top + (hasDesc ? 4 : 0), cPlayers - 10, hasDesc ? my + 2 : r.bottom },
+                      DT_LEFT | (hasDesc ? DT_BOTTOM : DT_VCENTER) | DT_SINGLELINE | DT_END_ELLIPSIS, chosen ? ink : a > 0.5f ? kWhite : kText);
+            if (hasDesc)
+            {
+                SelectObject(dc, g_font.tiny);
+                PlainText(dc, s.desc, RECT{ nameLeft, my + 3, cPlayers - 10, r.bottom - 2 }, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS, quiet);
+            }
             SelectObject(dc, g_font.normal);
             // Players as a small fill bar under the count ("-" until the server answered).
             const std::wstring count = s.live || s.maxPlayers > 0 ? std::to_wstring(s.players) + L" / " + std::to_wstring(s.maxPlayers) : L"\x2014";
-            PlainText(dc, count, RECT{ cPlayers, r.top, cPing, r.bottom - 8 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, kText);
+            PlainText(dc, count, RECT{ cPlayers, r.top, cPing, r.bottom - 8 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ink);
             const int barW = 64, fill = s.maxPlayers > 0 ? barW * std::min(s.players, s.maxPlayers) / s.maxPlayers : 0;
             BlendRect(dc, RECT{ cPlayers, r.bottom - 6, cPlayers + barW, r.bottom - 4 }, kWhite, 30);
             if (fill > 0)
@@ -1397,8 +1826,15 @@
             const int cy = (r.top + r.bottom) / 2;
             FillBox(dc, RECT{ cPing, cy - 4, cPing + 8, cy + 4 }, 0, dot, 255);
             PlainText(dc, ping == -2 ? L"..." : (ping < 0 ? T(L"offline", L"hors ligne") : std::to_wstring(ping) + L" ms"), RECT{ cPing + 16, r.top, cMode, r.bottom },
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE, ping == -1 ? kMuted : kText);
-            PlainText(dc, s.mode, RECT{ cMode, r.top, r.right - 6, r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kMuted);
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE, ping == -1 ? quiet : ink);
+            PlainText(dc, s.mode, RECT{ cMode, r.top, r.right - 40, r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, quiet);
+            // The favorite star (filled pink when it is one).
+            const bool fav = std::any_of(favorites.begin(), favorites.end(), [&](const auto& f) { return _wcsicmp(f.first.c_str(), s.address.c_str()) == 0; });
+            const RECT star{ r.right - 36, (r.top + r.bottom) / 2 - 14, r.right - 8, (r.top + r.bottom) / 2 + 14 };
+            g_starRects[i] = star;
+            SelectObject(dc, g_font.icon);
+            PlainText(dc, fav ? L"\xE735" : L"\xE734", star, DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                      fav ? RGB(240, 110, 170) : PtInRect(&star, g_mouse) ? (chosen ? ink : kWhite) : quiet);
         }
         if (g_servers.empty())
         {
@@ -1407,10 +1843,12 @@
             body.bottom = body.top + 100;
             SetTextColor(dc, kMuted);
             const std::wstring text =
-                g_listTab == 1 ? std::wstring(T(L"No recent server yet: the servers you join are kept here.", L"Pas encore de serveur récent : les serveurs que tu rejoins s'ajoutent ici."))
+                g_listTab == 2 ? std::wstring(T(L"No favorite yet: click the star of a server to keep it here.", L"Aucun favori pour l'instant : cliquez sur l'étoile d'un serveur pour le garder ici."))
+                : g_listTab == 1 ? std::wstring(T(L"No recent server yet: the servers you join are kept here.", L"Pas encore de serveur récent : les serveurs rejoints s'ajoutent ici."))
                 : g_masterState == 0 ? std::wstring(T(L"Loading the server list...", L"Chargement de la liste des serveurs..."))
-                : g_masterState == 2 ? T(L"The server list does not answer (", L"La liste des serveurs ne répond pas (") + Widen(g_masterUrl) + L")."
-                                     : std::wstring(T(L"No public server online right now. Host starts yours.", L"Aucun serveur public en ligne pour l'instant. Héberger lance le tien."));
+                : g_masterState == 2 ? std::wstring(T(L"The VI-MP server list is not available right now: join a server by its IP (on the right).",
+                                                    L"Connexion au serveur VI-MP non disponible pour le moment, rejoignez un serveur par IP (à droite)."))
+                                     : std::wstring(T(L"No public server online right now. Host starts yours.", L"Aucun serveur public en ligne pour l'instant. Héberger lance le vôtre."));
             DrawTextW(dc, text.c_str(), -1, &body, DT_LEFT | DT_WORDBREAK);
         }
         // Side: direct connect, the buttons, the chosen server.
@@ -1438,12 +1876,13 @@
             Label(dc, T(L"Chosen server", L"Serveur choisi"), RECT{ g_side.left + 20, dy + 12, g_side.right - 20, dy + 32 });
             if (g_selected >= 0 && g_selected < ServerCount())
             {
-                const ServerRow& s = g_servers[g_selected];
+                const ServerRow& s = Shown(g_selected);
                 SelectObject(dc, g_font.big);
                 PlainText(dc, s.name, RECT{ g_side.left + 20, dy + 38, g_side.right - 20, dy + 68 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kWhite);
                 const std::pair<std::wstring, std::wstring> lines[] = {
                     { T(L"Address", L"Adresse"), s.address },
                     { L"Mode", s.mode.empty() ? L"\x2014" : s.mode },
+                    { T(L"Country", L"Pays"), s.country.empty() ? L"\x2014" : s.country },
                     { T(L"Access", L"Accès"), !s.live ? L"\x2014" : s.locked ? T(L"Password", L"Mot de passe") : T(L"Open", L"Ouvert") } };
                 int ly = dy + 74;
                 for (const auto& [key, value] : lines)
@@ -1459,7 +1898,7 @@
             else
             {
                 SelectObject(dc, g_font.normal);
-                PlainText(dc, T(L"Click a server in the list.", L"Clique sur un serveur de la liste."), RECT{ g_side.left + 20, dy + 38, g_side.right - 20, dy + 62 },
+                PlainText(dc, T(L"Click a server in the list.", L"Cliquez sur un serveur de la liste."), RECT{ g_side.left + 20, dy + 38, g_side.right - 20, dy + 62 },
                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kMuted);
             }
         }
@@ -1472,92 +1911,98 @@
     int g_cardFocus = 0;
 
     bool InLobby() { return g_net != INVALID_SOCKET && !g_lobbyName.empty(); }
-    // The side bar's items: 0 Profile, 1 Servers, 2 Friends, 3 Lobby (on a server only), 4 Settings, 5 Quit.
-    constexpr int kNavLobby = 3, kNavSettings = 4, kNavQuit = 5;
+    // The side bar's items: 0 Home, 1 Profile, 2 Servers, 3 Friends, 4 Settings, 5 Quit. No lobby: joining a
+    // server starts the game (kNavLobby is no item, kept for the old lobby screen's code).
+    constexpr int kNavLobby = -100, kNavSettings = 4, kNavQuit = 5;
     int NavIndex()
     {
         switch (g_screen)
         {
         case Screen::Profile: return 0;
-        case Screen::Browser: return 1;
-        case Screen::Friends: return 2;
-        case Screen::Lobby: return kNavLobby;
+        case Screen::Account: return 1;
+        case Screen::Browser: return 2;
+        case Screen::Friends: return 3;
+        case Screen::Lobby: return 2;
         case Screen::Settings: return kNavSettings;
         default: return -1;
         }
     }
-    bool NavEnabled(int i) { return i != kNavLobby || InLobby() || g_screen == Screen::Lobby; }
+    bool NavEnabled(int) { return true; }
     const wchar_t* NavIcon(int i)
     {
-        static const wchar_t* icons[kNavItems] = { L"\xE77B", L"\xE774", L"\xE716", L"\xE8BD", L"\xE713", L"\xE7E8" };
+        static const wchar_t* icons[kNavItems] = { L"\xE80F", L"\xE77B", L"\xE774", L"\xE716", L"\xE713", L"\xE7E8" };
         return icons[i];
     }
     const wchar_t* NavText(int i)
     {
         switch (i)
         {
-        case 0: return T(L"Profile", L"Profil");
-        case 1: return T(L"Servers", L"Serveurs");
-        case 2: return T(L"Friends", L"Amis");
-        case kNavLobby: return T(L"Lobby", L"Salon");
+        case 0: return L"Home";
+        case 1: return T(L"Profile", L"Profil");
+        case 2: return T(L"Servers", L"Serveurs");
+        case 3: return T(L"Friends", L"Amis");
         case kNavSettings: return T(L"Settings", L"Paramètres");
         default: return T(L"Quit", L"Quitter");
         }
     }
 
+    // VI-MP's pages as tabs on one line under the page's name, like the game's own menus: LB / RB around
+    // them (PgUp / PgDn, the pad's shoulders go from one to the next), the current one white. The player
+    // (picture and name) at the right end. Quit: the Back key on Home (the hints at the bottom).
     void PaintNav(HDC dc, const RECT& client)
     {
-        // The bar: near-opaque dark, a hairline on its right, the accent line along it.
-        FillBox(dc, g_navPanel, 0, RGB(12, 9, 20), 236);
-        BlendRect(dc, RECT{ g_navPanel.right - 1, 0, g_navPanel.right, client.bottom }, kWhite, 26);
-        BoxShape(dc, RECT{ g_navPanel.right - 3, 0, g_navPanel.right - 1, client.bottom }, 0, kPink, kPurple, 200, 60, true);
-        DrawTitle(dc, L"VI-MP", kNavW / 2, 14, g_font.logo);
-        Label(dc, T(L"Multiplayer  \x2022  v", L"Multijoueur  \x2022  v") + std::wstring(kMpVersion), RECT{ 0, 86, kNavW, 106 }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        const int top = 70, bottom = 104;
+        int x = g_serverList.left;
+        const auto pad = [&](const wchar_t* glyph)
+        {
+            const RECT g{ x, top + 6, x + 34, bottom - 6 };
+            BoxOutline(dc, g, 6, kWhite, 200, 1);
+            SelectObject(dc, g_font.tiny);
+            PlainText(dc, glyph, g, DT_CENTER | DT_VCENTER | DT_SINGLELINE, kWhite);
+            x += 42;
+        };
+        pad(L"LB");
         const int active = NavIndex();
         for (int i = 0; i < kNavItems; ++i)
         {
-            const RECT r = g_nav[i];
-            const bool on = i == active, enabled = NavEnabled(i);
-            const float h = enabled ? g_navAnim[i].hover : 0.0f;
-            if (on)
+            if (i == kNavQuit)
             {
-                SoftShadow(dc, r, 0, 10, 4, 120);
-                BoxShape(dc, r, 0, kPink, kPurple, 240, 240);
+                g_nav[i] = {};
+                continue;
             }
-            else
-            {
-                if (h > 0.01f)
-                    FillBox(dc, r, 0, kWhite, static_cast<BYTE>(18 * h));
-                if (h > 0.01f)
-                    BoxShape(dc, RECT{ r.left, r.top, r.left + 3, r.bottom }, 0, kPink, kPurple, static_cast<BYTE>(255 * h), static_cast<BYTE>(255 * h), true);
-            }
-            if (g_navAnim[i].press > 0.01f)
-                FillBox(dc, r, 0, RGB(0, 0, 0), static_cast<BYTE>(70 * g_navAnim[i].press));
-            const COLORREF ink = on ? kWhite : !enabled ? RGB(95, 86, 112) : h > 0.5f ? kWhite : kText;
-            SelectObject(dc, g_font.icon);
-            PlainText(dc, NavIcon(i), RECT{ r.left + 18, r.top, r.left + 50, r.bottom }, DT_CENTER | DT_VCENTER | DT_SINGLELINE, on ? kWhite : enabled ? kSoftPink : ink);
-            SelectObject(dc, g_font.bold);
-            PlainText(dc, NavText(i), RECT{ r.left + 62, r.top, r.right - 12, r.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, ink);
-            if (i == 2 && !g_friends.empty())
+            std::wstring name = NavText(i);
+            CharUpperBuffW(name.data(), static_cast<DWORD>(name.size()));
+            const int w = TextWidth(dc, g_font.tab, name) + 34;
+            const RECT r{ x, top, x + w, bottom };
+            g_nav[i] = r;
+            const bool on = i == active;
+            const float h = g_navAnim[i].hover;
+            FillBox(dc, r, 0, on ? RGB(255, 255, 255) : RGB(20, 10, 30), static_cast<BYTE>(on ? 255 : 70 + 60 * h));
+            SelectObject(dc, g_font.tab);
+            PlainText(dc, name, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE, on ? RGB(40, 20, 50) : RGB(235, 225, 240));
+            if (i == 3 && !g_friends.empty())
             {
                 int online = 0;
                 for (const Friend& f : g_friends)
-                    online += FriendSeen(f.id) ? 1 : 0;
+                    online += FriendSeen(f.id) || f.online ? 1 : 0;
                 if (online)
-                    Label(dc, std::to_wstring(online) + T(L" online", L" en ligne"), RECT{ r.left + 62, r.top, r.right - 14, r.bottom }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-                          on ? kWhite : RGB(120, 225, 160));
+                {
+                    const RECT dot{ r.right - 12, r.top + 5, r.right - 4, r.top + 13 };
+                    FillBox(dc, dot, 4, RGB(80, 220, 130), 255);
+                }
             }
-            if (i == kNavLobby && !enabled)
-                Label(dc, T(L"offline", L"hors ligne"), RECT{ r.left + 62, r.top, r.right - 14, r.bottom }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, RGB(95, 86, 112));
+            x += w + 4;
         }
-        // The player above Quit: their square, name, and Discord when signed in.
-        const int py = g_nav[kNavQuit].top - 16 - 54;
-        Rule(dc, 16, kNavW - 16, py - 14, 24);
-        Avatar(dc, RECT{ 18, py, 18 + 46, py + 46 }, g_playerName, g_discordId);
+        x += 4;
+        pad(L"RB");
+        // The player at the right end: picture, name, Discord.
+        const int right = g_side.right;
+        Avatar(dc, RECT{ right - 34, top, right, bottom }, g_playerName, g_discordId);
         SelectObject(dc, g_font.bold);
-        PlainText(dc, g_playerName, RECT{ 76, py, kNavW - 16, py + 24 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kWhite);
+        PlainText(dc, g_playerName, RECT{ right - 300, top - 2, right - 44, top + 18 }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kWhite);
         Label(dc, InLobby() ? T(L"On ", L"Sur ") + g_lobbyName : g_discordName.empty() ? std::wstring(T(L"Offline", L"Hors ligne")) : L"Discord : " + g_discordName,
-              RECT{ 76, py + 24, kNavW - 16, py + 46 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, InLobby() ? RGB(120, 225, 160) : kMuted);
+              RECT{ right - 300, top + 16, right - 44, bottom }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, InLobby() ? RGB(120, 225, 160) : kMuted);
+        (void)client;
     }
 
     // The page's name at the top of the content, a line under it, the dev badge on the right.
@@ -1568,12 +2013,16 @@
         switch (g_screen)
         {
         case Screen::Profile:
-            title = T(L"PROFILE", L"PROFIL");
+            title = L"HOME";
             sub = T(L"Welcome, ", L"Bienvenue, ") + g_playerName;
+            break;
+        case Screen::Account:
+            title = T(L"PROFILE", L"PROFIL");
+            sub = T(L"Your in-game name and your picture", L"Votre pseudo en jeu et votre image");
             break;
         case Screen::Browser:
             title = T(L"SERVERS", L"SERVEURS");
-            sub = T(L"Choose a server, or type its address", L"Choisis un serveur, ou tape son adresse");
+            sub = T(L"Choose a server, or type its address", L"Choisissez un serveur ou saisissez son adresse");
             break;
         case Screen::Lobby:
             title = T(L"LOBBY", L"SALON");
@@ -1581,21 +2030,22 @@
             break;
         case Screen::Friends:
             title = T(L"FRIENDS", L"AMIS");
-            sub = T(L"Where your friends play", L"Où jouent tes amis");
+            sub = T(L"Where your friends play", L"Où jouent vos amis");
             break;
         default:
             title = T(L"SETTINGS", L"PARAMÈTRES");
             sub = T(L"VI-MP and the game", L"VI-MP et le jeu");
             break;
         }
+        // The page's name (condensed capitals, like the game's menus), its line beside it in small.
         SelectObject(dc, g_font.play);
-        ShadowText(dc, title, RECT{ left, 26, client.right - 300, 74 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        BoxShape(dc, RECT{ left, 76, left + 56, 80 }, 0, kPink, kPurple, 255, 255);
+        ShadowText(dc, title, RECT{ left, 14, client.right - 300, 62 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        const int tw = TextWidth(dc, g_font.play, title);
         SelectObject(dc, g_font.normal);
-        PlainText(dc, sub, RECT{ left + 70, 66, client.right - 300, 90 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kMuted);
-        DrawDevBadge(dc, g_side.right, 40);
+        PlainText(dc, sub, RECT{ left + tw + 22, 30, client.right - 420, 58 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kMuted);
+        DrawDevBadge(dc, g_side.right, 22);
         const int badge = TextWidth(dc, g_font.tiny, T(L"IN DEVELOPMENT", L"EN DÉVELOPPEMENT")) + 24;
-        PaintMusicControl(dc, g_side.right - badge - 14, 40);
+        PaintMusicControl(dc, g_side.right - badge - 14, 22);
     }
 
     // A small statistic: a square of the accent with its icon, then its name and value.
@@ -1622,7 +2072,12 @@
         StatTile(dc, g_statTiles[0], L"\xE77B", T(L"Player name", L"Pseudo"), g_playerName);
         // Discord: their picture in the square, else the icon.
         StatTile(dc, g_statTiles[1], L"\xE8F2", L"Discord", g_discordName.empty() ? T(L"Not linked", L"Non lié") : g_discordName, g_discordName.empty() ? kMuted : kWhite);
-        if (const auto it = g_avatars.find(g_discordId); it != g_avatars.end() && it->second)
+        if (g_myPicture)
+        {
+            const RECT& t = g_statTiles[1];
+            DrawCover(dc, RECT{ t.left, t.top, t.left + (t.bottom - t.top), t.bottom }, g_myPicture);
+        }
+        else if (const auto it = g_avatars.find(g_discordId); it != g_avatars.end() && it->second)
         {
             const RECT& t = g_statTiles[1];
             DrawCover(dc, RECT{ t.left, t.top, t.left + (t.bottom - t.top), t.bottom }, it->second);
@@ -1631,8 +2086,8 @@
         StatTile(dc, g_statTiles[3], L"\xE8BD", T(L"Status", L"Statut"), InLobby() ? g_lobbyName : T(L"Offline", L"Hors ligne"), InLobby() ? RGB(120, 225, 160) : kWhite);
         // The two big cards: play online (the server list), host (a server on this PC).
         const wchar_t* labels[2] = { T(L"PLAY ONLINE", L"JOUER EN LIGNE"), T(L"HOST", L"HÉBERGER") };
-        const wchar_t* subs[2] = { T(L"The server list: join your friends.", L"La liste des serveurs : rejoins tes amis."),
-                                   T(L"Start your server on this PC and join it.", L"Lance ton serveur sur ce PC et rejoins-le.") };
+        const wchar_t* subs[2] = { T(L"The server list: join your friends.", L"La liste des serveurs : rejoignez vos amis."),
+                                   T(L"Start your server on this PC and join it.", L"Lancez votre serveur sur ce PC et rejoignez-le.") };
         static const float fx[2] = { 0.3f, 0.8f }, fy[2] = { 0.45f, 0.4f }, zoom[2] = { 1.5f, 1.9f };
         for (int pass = 0; pass < 2; ++pass)   // the focused one last, over the other
         {
@@ -1645,6 +2100,56 @@
             SelectObject(dc, g_font.iconBig);
             PlainText(dc, i == 0 ? L"\xE768" : L"\xE968", sq, DT_CENTER | DT_VCENTER | DT_SINGLELINE, kWhite);
         }
+    }
+
+    // --- VI-MP: profile (the in-game name, the picture) -----------------------------------------
+    int g_accFocus = 0;   // 0 the name, 1 choose a picture, 2 Discord's picture
+    RECT g_accPicture{}, g_accField{}, g_accButtons[2]{};
+    Anim g_accAnim[2];
+
+    void PaintAccount(HDC dc)
+    {
+        Panel(dc, g_serverList);
+        Label(dc, T(L"Your profile", L"Votre profil"), RECT{ g_serverList.left + 24, g_serverList.top + 16, g_serverList.right - 24, g_serverList.top + 36 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, kSoftPink);
+        Rule(dc, g_serverList.left + 10, g_serverList.right - 10, g_serverList.top + 48, 26);
+        // The picture, big, with the name under it.
+        SoftShadow(dc, g_accPicture, 0, 14, 6, 140);
+        Avatar(dc, g_accPicture, g_playerName, g_discordId);
+        BoxOutline(dc, g_accPicture, 0, kPink, 210, 2);
+        SelectObject(dc, g_font.big);
+        PlainText(dc, g_playerName, RECT{ g_accPicture.left - 40, g_accPicture.bottom + 12, g_accPicture.right + 40, g_accPicture.bottom + 52 },
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kWhite);
+        SelectObject(dc, g_font.normal);
+        PlainText(dc, g_discordName.empty() ? std::wstring(T(L"Discord: not linked", L"Discord : non lié")) : L"Discord : " + g_discordName,
+                  RECT{ g_accPicture.left - 40, g_accPicture.bottom + 52, g_accPicture.right + 40, g_accPicture.bottom + 76 }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kMuted);
+        // The in-game name.
+        const int fx = g_accField.left;
+        Label(dc, T(L"In-game name", L"Pseudo en jeu"), RECT{ fx, g_accField.top - 26, g_accField.right, g_accField.top - 4 });
+        const bool focus = g_accFocus == 0;
+        // No box: the name on a line, pink while it is typed in.
+        FillBox(dc, RECT{ g_accField.left, g_accField.bottom - 2, g_accField.right, g_accField.bottom }, 0, focus ? RGB(240, 110, 170) : kWhite, static_cast<BYTE>(focus ? 255 : 70));
+        std::wstring text = g_playerName;
+        if (focus && (GetTickCount64() / 500) % 2 == 0)
+            text += L"|";
+        SelectObject(dc, g_font.normal);
+        PlainText(dc, text, RECT{ g_accField.left + 12, g_accField.top, g_accField.right - 8, g_accField.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kWhite);
+        RECT note{ fx, g_accField.bottom + 12, g_accField.right, g_accField.bottom + 110 };
+        SetTextColor(dc, kMuted);
+        DrawTextW(dc, T(L"Letters, digits, _ and -, 16 at most. It is the name the players see in game and in the chat; saved as you type.",
+                        L"Lettres, chiffres, _ et -, 16 au plus. C'est le nom que les joueurs voient en jeu et dans le chat ; enregistré dès la saisie."),
+                  -1, &note, DT_LEFT | DT_WORDBREAK);
+        // Side: the picture.
+        Panel(dc, g_side);
+        Label(dc, T(L"Picture", L"Image"), RECT{ g_side.left + 20, g_side.top + 16, g_side.right - 20, g_side.top + 36 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, kSoftPink);
+        const wchar_t* labels[2] = { T(L"CHOOSE A PICTURE", L"CHOISIR UNE IMAGE"), T(L"USE DISCORD'S", L"PRENDRE CELLE DE DISCORD") };
+        for (int b = 0; b < 2; ++b)
+            Button(dc, g_accButtons[b], labels[b], g_font.bold, b == 0, g_accAnim[b].hover, g_accAnim[b].press);
+        RECT side{ g_side.left + 20, g_accButtons[1].bottom + 20, g_side.right - 20, g_side.bottom - 14 };
+        SetTextColor(dc, kMuted);
+        DrawTextW(dc, g_myPicture ? T(L"Your picture is kept on this PC (PNG, JPEG...). Square ones look best.",
+                                      L"Votre image est enregistrée sur ce PC (PNG, JPEG...). Les images carrées rendent le mieux.")
+                                  : T(L"No picture chosen: your Discord picture is used.", L"Aucune image choisie : votre photo Discord est utilisée."),
+                  -1, &side, DT_LEFT | DT_WORDBREAK);
     }
 
     // --- VI-MP: friends ----------------------------------------------------------------------
@@ -1671,7 +2176,7 @@
         int online = 0;
         for (const Friend& f : g_friends)
             online += FriendSeen(f.id) || f.online ? 1 : 0;
-        Label(dc, T(L"Your friends", L"Tes amis"), RECT{ g_serverList.left + 24, g_serverList.top + 16, g_serverList.right - 24, g_serverList.top + 36 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, kSoftPink);
+        Label(dc, T(L"Your friends", L"Vos amis"), RECT{ g_serverList.left + 24, g_serverList.top + 16, g_serverList.right - 24, g_serverList.top + 36 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, kSoftPink);
         Label(dc, std::to_wstring(online) + T(L" online / ", L" en ligne / ") + std::to_wstring(g_friends.size()),
               RECT{ g_serverList.left + 24, g_serverList.top + 16, g_serverList.right - 24, g_serverList.top + 36 }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         Rule(dc, g_serverList.left + 10, g_serverList.right - 10, g_serverList.top + 48, 26);
@@ -1691,10 +2196,8 @@
             const RECT r = FriendRect(k);
             const bool focus = g_friendFocus == k;
             if (focus)
-            {
-                FillBox(dc, r, 0, kWhite, 14);
-                BoxShape(dc, RECT{ r.left, r.top, r.left + 3, r.bottom }, 0, kPink, kPurple, 255, 255, true);
-            }
+                FillBox(dc, r, 0, kWhite, 34);   // (light: the row's coloured statuses stay readable)
+            BlendRect(dc, RECT{ r.left, r.bottom + 2, r.right, r.bottom + 3 }, kWhite, 30);
             Avatar(dc, RECT{ r.left + 14, r.top + 6, r.left + 48, r.top + 40 }, f.name, f.id);
             const Seen* seen = FriendSeen(f.id);
             SelectObject(dc, g_font.bold);
@@ -1705,7 +2208,7 @@
             FillBox(dc, RECT{ r.left + 62, cy - 4, r.left + 70, cy + 4 }, 0, seen ? RGB(80, 220, 130) : f.online ? RGB(90, 160, 240) : RGB(110, 100, 125), 255);
             const std::wstring where = seen ? T(L"Online on ", L"En ligne sur ") + seen->server
                                             : !f.status.empty() ? L"Discord : " + f.status
-                                                                : std::wstring(T(L"Offline (or on a server you do not know)", L"Hors ligne (ou sur un serveur que tu ne connais pas)"));
+                                                                : std::wstring(T(L"Offline (or on a server you do not know)", L"Hors ligne (ou sur un serveur inconnu)"));
             PlainText(dc, where, RECT{ r.left + 78, r.top + 24, r.right - 220, r.bottom - 2 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                       seen ? RGB(150, 230, 180) : lit ? RGB(160, 200, 245) : kMuted);
             // Join (online) and remove.
@@ -1732,7 +2235,7 @@
             RECT body{ g_serverList.left + 24, g_serverList.top + 64, g_serverList.right - 24, g_serverList.top + 160 };
             SetTextColor(dc, kMuted);
             DrawTextW(dc, T(L"No friend yet. In a server's lobby, click the + beside a player; or add a Discord id on the right.",
-                            L"Pas encore d'ami. Dans le salon d'un serveur, clique sur le + à côté d'un joueur, ou ajoute un ID Discord à droite."),
+                            L"Aucun ami pour l'instant. Ajoutez un ID Discord à droite."),
                       -1, &body, DT_LEFT | DT_WORDBREAK);
         }
         // Side: add by Discord id, refresh, how it works.
@@ -1754,7 +2257,7 @@
         SelectObject(dc, g_font.normal);
         SetTextColor(dc, kMuted);
         DrawTextW(dc, T(L"Your friends are kept on this PC. You see where they play when their server is in your lists (public or recent).",
-                        L"Tes amis sont gardés sur ce PC. Tu vois où ils jouent quand leur serveur est dans tes listes (publics ou récents)."),
+                        L"Vos amis sont enregistrés sur ce PC. Vous voyez où ils jouent quand leur serveur figure dans vos listes (publics ou récents)."),
                   -1, &note, DT_LEFT | DT_WORDBREAK);
     }
 
@@ -1769,8 +2272,8 @@
         std::wstring line;
         switch (g_initState)
         {
-        case InitState::Checking: line = T(L"Checking your Discord account...", L"Vérification de ton compte Discord..."); break;
-        case InitState::Browser: line = T(L"Sign in with Discord in your browser (Authorize), then come back here.", L"Connecte-toi avec Discord dans ton navigateur (Autoriser), puis reviens ici."); break;
+        case InitState::Checking: line = T(L"Checking your Discord account...", L"Vérification de votre compte Discord..."); break;
+        case InitState::Browser: line = T(L"Sign in with Discord in your browser (Authorize), then come back here.", L"Connectez-vous avec Discord dans votre navigateur (Autoriser), puis revenez ici."); break;
         case InitState::Failed: line = g_initError; break;
         default: line = T(L"Signed in as ", L"Connecté en tant que ") + g_discordName; break;
         }
@@ -1779,7 +2282,7 @@
                   g_initState == InitState::Failed ? RGB(255, 170, 190) : kWhite);
         SelectObject(dc, g_font.normal);
         PlainText(dc, T(L"VI-MP needs your Discord account: servers know who plays (no password, no bot, only your public profile).",
-                        L"VI-MP a besoin de ton compte Discord : les serveurs savent qui joue (pas de mot de passe, pas de bot, seulement ton profil public)."),
+                        L"VI-MP nécessite votre compte Discord : les serveurs savent qui joue (aucun mot de passe, seulement votre profil public)."),
                   RECT{ 40, cy + 30, client.right - 40, cy + 56 }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kMuted);
         // Waiting: five squares lighting in turn. Failed: Try again / Quit.
         if (g_initState != InitState::Failed)

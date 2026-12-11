@@ -14,6 +14,12 @@ motd = Welcome!
 # The game mode shown in the server list.
 mode = Free roam
 
+# The line under the name in the server list (empty: the motd).
+description = 
+
+# The server's country, two letters (FR, BE, CH, CA, US...): its flag in the list.
+country = 
+
 # The TCP port players connect to (default 30120). Open/forward it in your
 # router and firewall so friends can join over the Internet.
 port = 30120
@@ -46,7 +52,8 @@ master_port = 30110
 
 # The loading screen players see while their game starts. A picture (.jpg or
 # .png, at most 8 MB) and a music (.mp3, at most 30 MB): files beside
-# Launch Server.exe (or full paths). VI-MP downloads them once. Empty: VI-MP's own.
+# Launch Server.exe (or full paths). VI-MP downloads them once. Empty: the defaults,
+# loading\default.png and loading\default.mp3 (VI-MP's own when they are missing).
 loading_image = 
 loading_music = 
 # A line under the server's name, and the server's Discord invite.
