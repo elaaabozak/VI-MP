@@ -68,11 +68,39 @@ namespace
         { "SET_ENTITY_VISIBLE",                   0x37B27ED0E86B4B03ull, 0 },   // (Entity, bool)
         { "SET_ENTITY_VISIBLE_REAL",              0x7CD027BC15860A21ull, 0 },   // (Entity, bool, bool)
         { "RESET_ENTITY_ALPHA",                   0xB88626548BB4610Bull, 0 },   // (Entity)
+        // Vehicles (nanoeray's ScriptHookVI trainer and VINet, both MIT: see THIRD-PARTY.txt).
+        { "GET_VEHICLE_PED_IS_IN",                0x1BAF6545A8D34CFDull, 0 },   // (Entity ped) -> Entity vehicle, zero on foot
+        { "SET_PED_INTO_VEHICLE",                 0xEE3A097B6582F6EBull, 0 },   // (Entity ped, Entity vehicle, int seat), -1 driver
+        { "SET_ENTITY_VELOCITY",                  0x6C024422F1CAC1EAull, 0 },   // (Entity, Vector3)
+        { "GET_CLOSEST_VEHICLE",                  0xC9BAE7E4AD0BA2FCull, 0 },   // (Vector3, float radius, u32 model, int flags) -> Entity
+        // The world rules (VISE's native index, MIT): no passers-by or traffic, no story.
+        { "SET_PED_DENSITY_MULTIPLIER_THIS_FRAME",            0x20E10293D13ADD21ull, 0 },   // (float)
+        { "SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME",   0x5E3FC76785AA9EBCull, 0 },   // (float, float)
+        { "SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",        0x03D84ECC9F9C8B14ull, 0 },   // (float)
+        { "SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", 0x6F1E15F3E06E2BBBull, 0 },   // (float)
+        { "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", 0xC729E2B501205689ull, 0 },   // (float)
+        { "SET_MISSION_FLAG",                     0x37A6A63FE57FA549ull, 0 },   // (bool): a mission is on, no other starts
+        { "SET_MAX_WANTED_LEVEL",                 0x11DC91E6D75B42D3ull, 0 },   // (int)
+        { "SCRIPT_THREAD_ITERATOR_RESET",         0x232797B2C6C7D147ull, 0 },   // ()
+        { "SCRIPT_THREAD_ITERATOR_GET_NEXT_THREAD_ID", 0x817C8283C31C04E9ull, 0 },   // () -> int, 0 at the end
+        { "GET_NAME_OF_SCRIPT_WITH_THIS_ID",      0xCA4D7C2F8DB34762ull, 0 },   // (int) -> const char*
+        { "GET_ID_OF_THIS_THREAD",                0x9410969FAAADA3CBull, 0 },   // () -> int
+        { "TERMINATE_THREAD",                     0xBF15E5AD7812AD51ull, 0 },   // (int)
+        // Fights between players (VISE's native index, MIT).
+        { "SET_ENTITY_HEALTH",                    0x742054EA53D89812ull, 0 },   // (Entity, int, int killer = 0)
+        { "GET_ENTITY_MAX_HEALTH",                0x92E8F3C3EA28A89Full, 0 },   // (Entity) -> int
+        { "IS_ENTITY_DEAD",                       0x18AFB44582A4E077ull, 0 },   // (Entity) -> bool
+        { "RESURRECT_PED",                        0x74639FCA8E43717Cull, 0 },   // (Entity)
+        { "SET_PED_MONEY",                        0x797B3E4A563769F1ull, 0 },   // (Entity, int)
     };
     enum NativeId { PLAYER_PED_ID, GET_ENTITY_COORDS, GET_ENTITY_HEADING, GET_ENTITY_HEALTH, GET_ENTITY_MODEL, REQUEST_MODEL,
                     HAS_MODEL_LOADED, VI_CREATE_PED_ASYNC, DOES_ENTITY_EXIST, DELETE_ENTITY, SET_ENTITY_COORDS_NO_OFFSET,
                     SET_ENTITY_HEADING, SET_ENTITY_AS_MISSION_ENTITY, SET_ENTITY_INVINCIBLE, SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
-                    SET_PED_KEEP_TASK, TASK_GO_STRAIGHT_TO_COORD, SET_ENTITY_VISIBLE, SET_ENTITY_VISIBLE_REAL, RESET_ENTITY_ALPHA, kNatives };
+                    SET_PED_KEEP_TASK, TASK_GO_STRAIGHT_TO_COORD, SET_ENTITY_VISIBLE, SET_ENTITY_VISIBLE_REAL, RESET_ENTITY_ALPHA,
+                    GET_VEHICLE_PED_IS_IN, SET_PED_INTO_VEHICLE, SET_ENTITY_VELOCITY, GET_CLOSEST_VEHICLE,
+                    SET_PED_DENSITY, SET_SCENARIO_PED_DENSITY, SET_VEHICLE_DENSITY, SET_RANDOM_VEHICLE_DENSITY, SET_PARKED_VEHICLE_DENSITY,
+                    SET_MISSION_FLAG, SET_MAX_WANTED_LEVEL, THREAD_ITERATOR_RESET, THREAD_ITERATOR_NEXT, NAME_OF_SCRIPT, ID_OF_THIS_THREAD,
+                    TERMINATE_THREAD, SET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH, IS_ENTITY_DEAD, RESURRECT_PED, SET_PED_MONEY, kNatives };
     static_assert(sizeof(g_nat) / sizeof(g_nat[0]) == kNatives, "one hash per NativeId");
 
     UINT64 N(NativeId id) { return g_nat[id].hash; }
@@ -148,7 +176,7 @@ namespace
     }
 
     // --- Shared state (network thread <-> script fiber) -------------------------------------------
-    struct Snapshot { ULONGLONG at; float x, y, z, heading, speed; };
+    struct Snapshot { ULONGLONG at; float x, y, z, heading, speed; UINT64 vehicle = 0; int health = 1; };   // health <= 0: dead   // vehicle: its model key, 0 on foot
     struct Remote
     {
         std::string name;
@@ -163,17 +191,38 @@ namespace
         ULONGLONG nextTask = 0, offSince = 0;
         ULONGLONG taskSince = 0, retryAt = 0;
         bool gone = false;
+        // Its vehicle (script fiber only): made with the game's vehicle request, found right after, the
+        // copy put in the driver's seat, then moved like the player's.
+        Entity car{};
+        UINT64 carModel = 0;
+        ULONGLONG carAskedAt = 0;
+        bool carSubmitted = false;
+        float carX = 0, carY = 0, carZ = 0;
+        int copyHealth = 0;   // the copy's health as made: anything less was done here (a hit to send)
+        bool dead = false;    // shown dead (the player's health at 0), until they are back
     };
 
     std::mutex g_lock;
     std::map<int, Remote> g_remotes;   // by player id
-    struct Local { bool valid = false; float x = 0, y = 0, z = 0, heading = 0, speed = 0; ULONGLONG seq = 0; } g_local;
+    struct Local { bool valid = false; float x = 0, y = 0, z = 0, heading = 0, speed = 0; ULONGLONG seq = 0; UINT64 vehicle = 0; int health = 1; } g_local;
+    std::deque<std::pair<int, int>> g_hurt;   // HURT from the server: (attacker, damage), for the fiber
+    std::deque<std::string> g_hits;           // HIT to send: our shots on the others' copies
+    Entity g_myCar{};   // the vehicle this player sits in (script fiber), never taken for another's
     int g_myId = 0;
     // The admin menu (vimp_admin.inc): this player's role on the server (ROLE: 1 moderator, 2 admin),
     // the server's answers to show (ADMINMSG) and the menu's commands to send (ADMIN). Under g_lock.
     int g_serverRole = 0;
     std::deque<std::string> g_adminIn, g_adminOut;
     volatile bool g_stop = false;
+    // The server's world (WORLD): where players arrive and the model every player is drawn with.
+    struct WorldInfo
+    {
+        bool known = false, spawn = false;
+        float x = 0, y = 0, z = 0, heading = 0;
+        UINT64 model = 0;
+        bool ambient = false, story = false;   // the server's world rules (older servers: both off)
+        std::vector<std::string> block;        // more scripts to stop, by name
+    } g_world;
     std::string g_server, g_session;
 
     std::vector<std::string> Split(const std::string& s)
@@ -197,7 +246,8 @@ namespace
         {
             const int id = atoi(f[1].c_str());
             Snapshot s{ GetTickCount64(), (float)atof(f[3].c_str()), (float)atof(f[4].c_str()), (float)atof(f[5].c_str()),
-                        (float)atof(f[6].c_str()), (float)atof(f[7].c_str()) };
+                        (float)atof(f[6].c_str()), (float)atof(f[7].c_str()), f.size() >= 9 ? _strtoui64(f[8].c_str(), nullptr, 10) : 0,
+                        f.size() >= 10 ? atoi(f[9].c_str()) : 1 };
             std::lock_guard<std::mutex> l(g_lock);
             Remote& r = g_remotes[id];
             if (r.snaps.empty())
@@ -222,6 +272,44 @@ namespace
         {
             g_myId = atoi(f[1].c_str());
             Log("VI-MP: connected to %s as player %d", g_server.c_str(), g_myId);
+        }
+        else if (f[0] == "WORLD" && f.size() >= 6)
+        {
+            // WORLD <x> <y> <z> <heading> <model key, hex or 0>: the arrival point (none: x y z all 0).
+            std::lock_guard<std::mutex> l(g_lock);
+            g_world.x = static_cast<float>(atof(f[1].c_str()));
+            g_world.y = static_cast<float>(atof(f[2].c_str()));
+            g_world.z = static_cast<float>(atof(f[3].c_str()));
+            g_world.heading = static_cast<float>(atof(f[4].c_str()));
+            g_world.spawn = g_world.x != 0.0f || g_world.y != 0.0f || g_world.z != 0.0f;
+            g_world.model = _strtoui64(f[5].c_str(), nullptr, 16);
+            g_world.ambient = f.size() >= 7 && f[6] == "1";
+            g_world.story = f.size() >= 8 && f[7] == "1";
+            g_world.block.clear();
+            if (f.size() >= 9)
+            {
+                std::string name;
+                for (const char ch : f[8] + ",")
+                    if (ch == ',')
+                    {
+                        while (!name.empty() && name.back() == ' ')
+                            name.pop_back();
+                        if (!name.empty())
+                            g_world.block.push_back(name);
+                        name.clear();
+                    }
+                    else if (ch != ' ' || !name.empty())
+                        name += static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+            }
+            if (g_world.model)
+                g_set.pedModel = g_world.model;   // everyone is drawn with the server's model
+            g_world.known = true;
+            Log("VI-MP: the server's world: arrival %.1f %.1f %.1f, model %016llX", g_world.x, g_world.y, g_world.z, g_world.model);
+        }
+        else if (f[0] == "HURT" && f.size() >= 3)
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            g_hurt.push_back({ atoi(f[1].c_str()), atoi(f[2].c_str()) });
         }
         else if (f[0] == "ROLE" && f.size() >= 2)
         {
@@ -360,11 +448,18 @@ namespace
                     }
                     for (const std::string& line : admin)
                         alive = alive && SendLine(s, line);
+                    std::deque<std::string> hits;
+                    {
+                        std::lock_guard<std::mutex> l(g_lock);
+                        hits.swap(g_hits);
+                    }
+                    for (const std::string& line : hits)
+                        alive = alive && SendLine(s, line);
                     if (me.valid && me.seq != sentSeq)
                     {
                         sentSeq = me.seq;
                         char line[160];
-                        sprintf_s(line, "POS\t%.3f\t%.3f\t%.3f\t%.2f\t%.3f", me.x, me.y, me.z, me.heading, me.speed);
+                        sprintf_s(line, "POS\t%.3f\t%.3f\t%.3f\t%.2f\t%.3f\t%llu\t%d", me.x, me.y, me.z, me.heading, me.speed, me.vehicle, me.health);
                         alive = SendLine(s, line);
                     }
                 }
@@ -405,11 +500,27 @@ namespace
                 const Snapshot& b = snaps[i];
                 const float t = b.at > a.at ? static_cast<float>(at - a.at) / static_cast<float>(b.at - a.at) : 1.0f;
                 out = { at, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, LerpAngle(a.heading, b.heading, t),
-                        a.speed + (b.speed - a.speed) * t };
+                        a.speed + (b.speed - a.speed) * t, b.vehicle, b.health };
                 return true;
             }
-        // Newer than the last one: hold it (a short extrapolation would go here).
+        // Newer than the last one (a late or lost packet): carried on along its last velocity for up to
+        // 300 ms, so a moving player does not stop and jump; then held.
         out = snaps.back();
+        if (snaps.size() >= 2)
+        {
+            const Snapshot& a = snaps[snaps.size() - 2];
+            const Snapshot& b = snaps.back();
+            const float span = b.at > a.at ? static_cast<float>(b.at - a.at) : 0.0f;
+            if (span > 0.0f && span < 1500.0f)
+            {
+                const float ahead = static_cast<float>(std::min<ULONGLONG>(at - b.at, 300));
+                const float k = ahead / span;
+                out.x = b.x + (b.x - a.x) * k;
+                out.y = b.y + (b.y - a.y) * k;
+                out.z = b.z + (b.z - a.z) * k;
+                out.at = at;
+            }
+        }
         return true;
     }
 
@@ -454,8 +565,8 @@ namespace
             invokeVoid(N(SET_BLOCKING_OF_NON_TEMPORARY_EVENTS), r.ped, true);
         if (N(SET_PED_KEEP_TASK))
             invokeVoid(N(SET_PED_KEEP_TASK), r.ped, true);
-        if (N(SET_ENTITY_INVINCIBLE))
-            invokeVoid(N(SET_ENTITY_INVINCIBLE), r.ped, true);
+        // Not invincible: shots on the copy are measured (Fight) and sent to the player, its health put back.
+        r.copyHealth = N(GET_ENTITY_HEALTH) ? invoke<int>(N(GET_ENTITY_HEALTH), r.ped) : 0;
         Log("VI-MP: %s is drawn (ped %016llX:%016llX)", r.name.c_str(), r.ped.type, r.ped.id);
     }
 
@@ -727,6 +838,7 @@ namespace
     // faster when more than 1 m behind, slower when ahead; teleported only when it is too far off
     // (3 m, plus some slack for runners) or stuck off the spot of a standing player for 2 s.
     constexpr float kStop = 0.4f, kWalkMax = 2.5f, kRunMax = 6.0f, kLookAhead = 0.6f, kSnap = 3.0f;
+    constexpr float kFast = 8.5f;   // m/s: faster than any run (in a vehicle): placed every frame, not walked
 
     void GoTo(const Entity& ped, float x, float y, float z, float blend)
     {
@@ -796,6 +908,177 @@ namespace
         r.blend = blend;
     }
 
+    bool CarStep(int id, Remote& r, const Snapshot& s, const Snapshot& before, ULONGLONG now);
+
+    // Fights (under g_lock): the copy shows the player's death (health 0: it falls and stays) and comes
+    // back with them. A drop of the copy's health was done in this game: sent to the player (HIT), and
+    // the copy's health put back, the player's own game deciding. True while shown dead.
+    bool Fight(int id, Remote& r, const Snapshot& s)
+    {
+        if (!N(SET_ENTITY_HEALTH) || !N(GET_ENTITY_HEALTH))
+            return false;
+        if (s.health <= 0)
+        {
+            if (!r.dead)
+            {
+                r.dead = true;
+                invokeVoid(N(SET_ENTITY_HEALTH), r.ped, 0, 0);
+                Log("VI-MP: %s is dead", r.name.c_str());
+            }
+            return true;
+        }
+        if (r.dead)
+        {
+            r.dead = false;   // back: a new copy where they respawned
+            DeletePed(r.ped);
+            r.car = Entity{};
+            return true;
+        }
+        const int hp = invoke<int>(N(GET_ENTITY_HEALTH), r.ped);
+        if (r.copyHealth > 0 && hp < r.copyHealth)
+        {
+            g_hits.push_back("HIT\t" + std::to_string(id) + "\t" + std::to_string(r.copyHealth - hp));
+            if (hp <= 0 || (N(IS_ENTITY_DEAD) && invoke<bool>(N(IS_ENTITY_DEAD), r.ped)))
+            {
+                DeletePed(r.ped);   // killed here: made again, the player's game says if they died
+                r.car = Entity{};
+                return true;
+            }
+            invokeVoid(N(SET_ENTITY_HEALTH), r.ped, r.copyHealth, 0);
+        }
+        return false;
+    }
+
+    // This player's side (script fiber): the others' hits taken, the health sent; dead 8 s with no
+    // respawn from the game: back on their feet at the server's arrival point (or where they fell).
+    int LocalFight(const Entity& ped, ULONGLONG now)
+    {
+        static ULONGLONG deadSince = 0;
+        if (!N(GET_ENTITY_HEALTH) || !N(SET_ENTITY_HEALTH))
+            return 1;
+        std::deque<std::pair<int, int>> hurt;
+        WorldInfo w;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            hurt.swap(g_hurt);
+            w = g_world;
+        }
+        int hp = invoke<int>(N(GET_ENTITY_HEALTH), ped);
+        for (const auto& [attacker, damage] : hurt)
+            if (hp > 0)
+            {
+                hp = hp > damage ? hp - damage : 0;
+                invokeVoid(N(SET_ENTITY_HEALTH), ped, hp, 0);
+                Log("VI-MP: hit by player %d (%d), health %d", attacker, damage, hp);
+            }
+        const bool dead = hp <= 0 || (N(IS_ENTITY_DEAD) && invoke<bool>(N(IS_ENTITY_DEAD), ped));
+        if (!dead)
+        {
+            deadSince = 0;
+            return hp > 0 ? hp : 1;
+        }
+        if (!deadSince)
+            deadSince = now;
+        else if (now - deadSince > 8000 && N(RESURRECT_PED))
+        {
+            deadSince = 0;
+            invokeVoid(N(RESURRECT_PED), ped);
+            const int full = N(GET_ENTITY_MAX_HEALTH) ? invoke<int>(N(GET_ENTITY_MAX_HEALTH), ped) : 200;
+            invokeVoid(N(SET_ENTITY_HEALTH), ped, full > 0 ? full : 200, 0);
+            if (w.spawn)
+                invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), ped, Vector3{ w.x, w.y, w.z, 0 }, false, false, 0, -1.0f);
+            Log("VI-MP: respawned");
+        }
+        return 0;
+    }
+
+    // The story's scripts stopped when story = off: missions and what they put on the map. Names known
+    // from the title's scripts, plus the server's block_scripts. Lower case; a trailing * matches a prefix.
+    const char* const kStoryScripts[] = {
+        "mission_triggerer*", "missiontrigger*", "mission_launcher*", "flow_controller*", "main_flow*", "story_*",
+        "random_event*", "randomevent*", "re_*", "blip_controller*", "ambient_blips*", "map_blips*", "launcher_*",
+    };
+
+    bool NameMatches(const std::string& name, const std::string& pattern)
+    {
+        if (!pattern.empty() && pattern.back() == '*')
+            return name.compare(0, pattern.size() - 1, pattern, 0, pattern.size() - 1) == 0;
+        return name == pattern;
+    }
+
+    // Every frame in the world, online. Passers-by and traffic: none unless the server allows them (all that
+    // remains are the players and their vehicles, the same for everyone). The story: no mission can start
+    // (the mission flag held), no police, and its scripts stopped (once a second, listed once in the log).
+    void WorldRules(ULONGLONG now)
+    {
+        WorldInfo w;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            w = g_world;
+        }
+        if (!w.known)
+            return;
+        if (!w.ambient)
+        {
+            for (NativeId id : { SET_PED_DENSITY, SET_VEHICLE_DENSITY, SET_RANDOM_VEHICLE_DENSITY, SET_PARKED_VEHICLE_DENSITY })
+                if (N(id))
+                    invokeVoid(N(id), 0.0f);
+            if (N(SET_SCENARIO_PED_DENSITY))
+                invokeVoid(N(SET_SCENARIO_PED_DENSITY), 0.0f, 0.0f);
+        }
+        static ULONGLONG nextSweep = 0;
+        static bool listed = false;
+        if (now < nextSweep)
+            return;
+        nextSweep = now + 1000;
+        if (!w.story)
+        {
+            if (N(SET_MISSION_FLAG))
+                invokeVoid(N(SET_MISSION_FLAG), true);
+            if (N(SET_MAX_WANTED_LEVEL))
+                invokeVoid(N(SET_MAX_WANTED_LEVEL), 0);
+            // No money in multiplayer: the player carries none.
+            if (N(SET_PED_MONEY) && N(PLAYER_PED_ID))
+                invokeVoid(N(SET_PED_MONEY), invoke<Entity>(N(PLAYER_PED_ID)), 0);
+        }
+        if ((w.story && w.block.empty()) || !N(THREAD_ITERATOR_RESET) || !N(THREAD_ITERATOR_NEXT) || !N(NAME_OF_SCRIPT))
+            return;
+        const int self = N(ID_OF_THIS_THREAD) ? invoke<int>(N(ID_OF_THIS_THREAD)) : 0;
+        invokeVoid(N(THREAD_ITERATOR_RESET));
+        std::string all;
+        for (int guard = 0; guard < 2048; ++guard)
+        {
+            const int id = invoke<int>(N(THREAD_ITERATOR_NEXT));
+            if (!id)
+                break;
+            const char* raw = invoke<const char*>(N(NAME_OF_SCRIPT), id);
+            if (!raw || id == self)
+                continue;
+            std::string name(raw);
+            for (char& ch : name)
+                ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+            if (!listed)
+                all += name + " ";
+            bool stop = false;
+            if (!w.story)
+                for (const char* p : kStoryScripts)
+                    stop = stop || NameMatches(name, p);
+            for (const std::string& p : w.block)
+                stop = stop || NameMatches(name, p);
+            if (stop && N(TERMINATE_THREAD))
+            {
+                invokeVoid(N(TERMINATE_THREAD), id);
+                Log("VI-MP: game script stopped (server rules): %s", name.c_str());
+            }
+        }
+        if (!listed)
+        {
+            listed = true;
+            Log("VI-MP: game scripts running: %s", all.c_str());
+        }
+    }
+    void Park(Remote& r);
+
     void DrawOthers(bool draw)
     {
         const ULONGLONG now = GetTickCount64();
@@ -807,7 +1090,10 @@ namespace
             if (r.gone)
             {
                 if (draw)
+                {
+                    Park(r);   // their vehicle stays where they left it (/clear removes it)
                     DeletePed(r.ped);
+                }
                 if (r.strong)
                     g_spawnBusyUntil = 0;   // its task stays pinned; the ped, if made, stays a stray NPC
                 it = g_remotes.erase(it);
@@ -821,22 +1107,160 @@ namespace
                     Log("VI-MP: %s's ped is gone, making it again", r.name.c_str());
                     r.ped = Entity{};
                 }
+                Snapshot before{};
+                Sample(r.snaps, at - 100, before);
                 if (!r.ped.valid())
                     Spawn(it->first, r, s, now);
-                else if (!g_set.walk || !N(TASK_GO_STRAIGHT_TO_COORD))
-                    Place(r.ped, s);
+                else if (Fight(it->first, r, s))
+                    ;   // dead: lies where they fell
+                else if (CarStep(it->first, r, s, before, now))
+                    ;   // driving: the vehicle is placed, the copy sits in it
+                else if (!g_set.walk || !N(TASK_GO_STRAIGHT_TO_COORD) || s.speed > kFast)
+                    Place(r.ped, s);   // gliding: faster than running (a vehicle) or motion=glide
                 else
-                {
-                    Snapshot before{};
-                    Sample(r.snaps, at - 100, before);
                     Move(r, s, before, now);
-                }
             }
             // Old snapshots are dropped, keeping one before the shown time.
             while (r.snaps.size() > 2 && r.snaps[1].at < at)
                 r.snaps.pop_front();
             ++it;
         }
+    }
+
+    namespace admin { bool SubmitVehicleAt(UINT64 model, float x, float y, float z, float heading); }
+
+    // A remote player's vehicle: made when they get in one (the game's vehicle request at their place),
+    // found right after (the closest vehicle there that is no one else's), the copy put in the driver's
+    // seat; then placed with their position, heading and velocity every frame. True while they drive.
+    // Vehicles the others got out of: they stay in the world, stopped where they were left, until
+    // /clear (around this player) or the player gets back into one of the same model close by.
+    struct Parked { Entity car; UINT64 model; };
+    std::vector<Parked> g_parked;
+
+    void Park(Remote& r)
+    {
+        if (r.car.valid() && Exists(r.car))
+        {
+            if (N(SET_ENTITY_VELOCITY))
+                invokeVoid(N(SET_ENTITY_VELOCITY), r.car, Vector3{ 0, 0, 0, 0 });
+            g_parked.push_back({ r.car, r.carModel });
+        }
+        r.car = Entity{};
+        r.carModel = 0;
+        r.carSubmitted = false;
+    }
+
+    // /clear: the parked vehicles within the radius go. Returns how many.
+    int ClearParked(const Vector3& p, float radius)
+    {
+        int n = 0;
+        for (auto it = g_parked.begin(); it != g_parked.end();)
+        {
+            bool near_ = !Exists(it->car);
+            if (!near_)
+            {
+                const Vector3 c = invoke<Vector3>(N(GET_ENTITY_COORDS), it->car, false);
+                near_ = (c.x - p.x) * (c.x - p.x) + (c.y - p.y) * (c.y - p.y) + (c.z - p.z) * (c.z - p.z) < radius * radius;
+                if (near_)
+                    DeletePed(it->car), ++n;
+            }
+            it = near_ ? g_parked.erase(it) : it + 1;
+        }
+        return n;
+    }
+
+    // A parked vehicle of that model within a few metres (the player getting back into it), taken back.
+    Entity Unpark(UINT64 model, const Snapshot& s)
+    {
+        for (auto it = g_parked.begin(); it != g_parked.end(); ++it)
+            if (it->model == model && Exists(it->car))
+            {
+                const Vector3 c = invoke<Vector3>(N(GET_ENTITY_COORDS), it->car, false);
+                if ((c.x - s.x) * (c.x - s.x) + (c.y - s.y) * (c.y - s.y) < 36.0f)
+                {
+                    const Entity e = it->car;
+                    g_parked.erase(it);
+                    return e;
+                }
+            }
+        return Entity{};
+    }
+
+    bool CarStep(int id, Remote& r, const Snapshot& s, const Snapshot& before, ULONGLONG now)
+    {
+        const bool canCars = N(SET_PED_INTO_VEHICLE) && N(GET_CLOSEST_VEHICLE) && N(REQUEST_MODEL) && N(HAS_MODEL_LOADED);
+        if (!s.vehicle || !canCars)
+        {
+            if (r.car.valid() || r.carModel)
+            {
+                Park(r);   // stays there, stopped
+                if (r.ped.valid())
+                    Place(r.ped, s);   // out of it, where they stand
+            }
+            return false;
+        }
+        if (r.car.valid() && !Exists(r.car))
+            r.car = Entity{};
+        if (r.carModel != s.vehicle)
+        {
+            Park(r);
+            r.carModel = s.vehicle;
+            r.carSubmitted = false;
+            r.carAskedAt = now;
+            invokeVoid(N(REQUEST_MODEL), s.vehicle, false);
+        }
+        if (!r.car.valid() && !r.carSubmitted)
+        {
+            r.car = Unpark(s.vehicle, s);   // back into the one they left
+            if (r.car.valid() && r.ped.valid())
+                invokeVoid(N(SET_PED_INTO_VEHICLE), r.ped, r.car, -1);
+        }
+        if (!r.car.valid())
+        {
+            if (!r.carSubmitted)
+            {
+                if (!invoke<bool>(N(HAS_MODEL_LOADED), s.vehicle))
+                {
+                    if (now - r.carAskedAt > 10000)
+                        r.carAskedAt = now, invokeVoid(N(REQUEST_MODEL), s.vehicle, false);
+                    return false;   // walks along meanwhile
+                }
+                r.carSubmitted = admin::SubmitVehicleAt(s.vehicle, s.x, s.y, s.z, s.heading);
+                r.carAskedAt = now;
+                r.carX = s.x, r.carY = s.y, r.carZ = s.z;
+                Log("VI-MP: %s drives model %016llX: vehicle asked (%s)", r.name.c_str(), s.vehicle, r.carSubmitted ? "ok" : "refused");
+                return false;
+            }
+            // The game makes it in a few frames: the closest vehicle at that place that no one uses.
+            const Entity found = invoke<Entity>(N(GET_CLOSEST_VEHICLE), Vector3{ r.carX, r.carY, r.carZ, 0 }, 8.0f, static_cast<DWORD>(0), 0);
+            bool taken = found.valid() && found.type == g_myCar.type && found.id == g_myCar.id;
+            for (const auto& [oid, o] : g_remotes)
+                if (oid != id && o.car.valid() && o.car.type == found.type && o.car.id == found.id)
+                    taken = true;
+            for (const Parked& pk : g_parked)
+                if (pk.car.type == found.type && pk.car.id == found.id)
+                    taken = true;
+            if (found.valid() && !taken)
+            {
+                r.car = found;
+                if (N(SET_ENTITY_AS_MISSION_ENTITY))
+                    invokeVoid(N(SET_ENTITY_AS_MISSION_ENTITY), r.car, true, true);
+                if (r.ped.valid())
+                    invokeVoid(N(SET_PED_INTO_VEHICLE), r.ped, r.car, -1);
+                Log("VI-MP: %s's vehicle is made, the copy drives it", r.name.c_str());
+            }
+            else if (now - r.carAskedAt > 5000)
+                r.carSubmitted = false;   // asked again
+            return r.car.valid();
+        }
+        // Placed where it is shown, its heading, and moving at the player's speed (smooth between frames).
+        Place(r.car, s);
+        if (N(SET_ENTITY_VELOCITY))
+        {
+            const float dt = s.at > before.at ? (s.at - before.at) / 1000.0f : 0.1f;
+            invokeVoid(N(SET_ENTITY_VELOCITY), r.car, Vector3{ (s.x - before.x) / dt, (s.y - before.y) / dt, (s.z - before.z) / dt, 0 });
+        }
+        return true;
     }
 
     void LogOthers(const Vector3& me)
@@ -859,6 +1283,7 @@ namespace
             }
     }
 
+int ClearParked(const Vector3& p, float radius);
 #include "vimp_admin.inc"
 
     void ScriptMain()
@@ -919,7 +1344,26 @@ namespace
                 {
                     const bool placed = p.x != 0.0f || p.y != 0.0f || p.z != 0.0f;
                     placedSince = placed ? (placedSince ? placedSince : now) : 0;
-                    if (placedSince && now - placedSince >= 2000)
+                    WorldInfo world;
+                    {
+                        std::lock_guard<std::mutex> l(g_lock);
+                        world = g_world;
+                    }
+                    // The server's arrival point: the player is put there under the loading screen, then the
+                    // world gets 3 s to come in around them before the screen goes.
+                    static bool moved = false;
+                    if (online && placedSince && now - placedSince >= 2000 && world.spawn && !moved && N(SET_ENTITY_COORDS_NO_OFFSET))
+                    {
+                        moved = true;
+                        invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), ped, Vector3{ world.x, world.y, world.z, 0 }, false, false, 0, -1.0f);
+                        if (N(SET_ENTITY_HEADING))
+                            invokeVoid(N(SET_ENTITY_HEADING), ped, world.heading);
+                        placedSince = now + 1000;
+                        Log("VI-MP: put at the server's arrival point (%.1f %.1f %.1f)", world.x, world.y, world.z);
+                    }
+                    // (Waits up to 6 s for the server's world, then goes on without it.)
+                    const bool ready = !online || world.known || (placedSince && now - placedSince >= 6000);
+                    if (ready && placedSince && now >= placedSince && now - placedSince >= 2000 && (!world.spawn || moved || !online))
                     {
                         worldSaid = true;
                         if (inWorld)
@@ -927,7 +1371,21 @@ namespace
                         Log("VI-MP: in the world (x %.1f y %.1f z %.1f), the loading screen goes", p.x, p.y, p.z);
                     }
                 }
-                const float heading = N(GET_ENTITY_HEADING) ? invoke<float>(N(GET_ENTITY_HEADING), ped) : 0.0f;
+                // In a vehicle: the vehicle's model, position and heading are what the others copy.
+                UINT64 carModel = 0;
+                Entity car{};
+                if (N(GET_VEHICLE_PED_IS_IN) && N(GET_ENTITY_MODEL))
+                {
+                    car = invoke<Entity>(N(GET_VEHICLE_PED_IS_IN), ped);
+                    if (car.valid())
+                    {
+                        carModel = invoke<UINT64>(N(GET_ENTITY_MODEL), car);
+                        p = invoke<Vector3>(N(GET_ENTITY_COORDS), car, false);
+                    }
+                }
+                g_myCar = car;
+                const Entity facing = car.valid() ? car : ped;
+                const float heading = N(GET_ENTITY_HEADING) ? invoke<float>(N(GET_ENTITY_HEADING), facing) : 0.0f;
                 // Speed from the last two positions (no GET_ENTITY_SPEED hash yet).
                 float speed = 0;
                 if (lastAt && now > lastAt)
@@ -937,12 +1395,15 @@ namespace
                 }
                 last = p;
                 lastAt = now;
+                const int myHealth = online ? LocalFight(ped, now) : 1;
                 std::lock_guard<std::mutex> l(g_lock);
-                g_local = { true, p.x, p.y, p.z, heading, speed, g_local.seq + 1 };
+                g_local = { true, p.x, p.y, p.z, heading, speed, g_local.seq + 1, carModel, myHealth };
             }
             if (online)
             {
                 DrawOthers(draw);
+                if (worldSaid)
+                    WorldRules(now);
                 admin::Tick(ped, p);
             }
             if (now >= nextLog)

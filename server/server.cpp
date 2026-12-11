@@ -68,6 +68,12 @@
 
 namespace fs = std::filesystem;
 
+#if __has_include("../../src/common/version.h")
+#include "../../src/common/version.h"   // VI-AIO's version: players must have the same one
+#else
+#define VI_VERSION_STR "0.0.0"
+#endif
+
 namespace
 {
     constexpr int kProtocol = 1;
@@ -77,7 +83,14 @@ namespace
         std::string name = "VI-MP Server";
         std::string motd = "Welcome!";
         std::string mode = "Free roam";
-        std::string description = "This is a VI-MP Custom Server";   // the line under the name in the server list
+        std::string description = "This is a VI-MP Custom Server";
+        // Where players arrive (x y z heading in radians; empty: where the game puts them) and the
+        // model every player is drawn with (a model's name or its key in hex; empty: the default).
+        std::string spawn = "-6321.68 79.21 8.03 0";
+        bool ambient = false;        // the game's own passers-by and traffic
+        bool story = false;          // the story: missions, their map icons, random events, police
+        std::string blockScripts;    // more game scripts every player stops (names, comma separated)
+        std::string playerModel = "0x6F4A92E77592F563";   // the line under the name in the server list
         std::string country;       // two letters (FR, BE, US...): its flag in the list (empty: a white flag, not set)
         int port = 30120;
         int maxPlayers = 32;
@@ -86,12 +99,12 @@ namespace
         std::vector<std::string> resources;   // "ensure <name>" lines: folders in resources\ beside the exe
         bool discordRequired = true;
         std::string discordClientId = "1580396550281240709";   // VI-MP's Discord app (tokens of other apps are refused)
-        std::string masterUrl = "http://127.0.0.1:30110";      // the master server list public servers tell they are there
+        std::string masterUrl = "http://93.113.206.32:30110";      // the master server list public servers tell they are there
         bool master = false;         // this server is the master list too
         int masterPort = 30110;      // where it answers as the master list
         // What players see while their game loads (VI-MP's loading screen): a picture and a music of
         // this server's (files beside Launch Server.exe), a line and the server's Discord invite.
-        std::string loadingImage = "loading/default.png", loadingMusic = "loading/default.mp3", loadingText, discordLink;
+        std::string loadingImage = "loading/default.jpg", loadingMusic = "loading/default.mp3", loadingText, discordLink;
         // Staff by Discord id: admins get the whole admin menu in game (teleport, vehicles);
         // moderators teleport only (kick and ban: the console, for now).
         std::vector<std::string> admins, moderators;
@@ -127,7 +140,12 @@ namespace
         std::string session;
         int id = 0;
         bool game = false;
+        ULONGLONG hitWindow = 0;       // HIT flood guard
+        int hits = 0;
         std::string lastPos;           // a game connection's last POS fields (sent to games that join later)
+        float px = 0, py = 0;          // its last position (x, y), for who hears its moves
+        bool placed = false;
+        std::map<int, unsigned long long> farSent;   // per other player: when their far move was last sent (ms)
         std::string dropReason;        // why the server closed it (kicked by a resource or the console)
         std::mutex sendLock;
     };
@@ -198,6 +216,22 @@ namespace
                "motd = " << g_cfg.motd << "\n\n"
                "# The game mode shown in the server list.\n"
                "mode = " << g_cfg.mode << "\n\n"
+               "# Where players arrive: x y z heading (radians). Empty: where the game puts them.\n"
+               "spawn = " << g_cfg.spawn << "\n\n"
+               "# The model every player is drawn with: a model's name or its key in hex. Keys known to work:\n"
+               "#   0x6F4A92E77592F563  0x1DAA0FB76A94FC2C  0xCB497456903293DE  0x3B629271B16A085E  0xB50ECC15B661FDE5\n"
+               "#   0xCDE2077F65E4A194  0x66EC502F0BDDFF4B  0x9A3A5AAAEE35D3E4  0x09BA59DF13C72376  0xDA38B803052ADE88\n"
+               "#   0x0FFFDD3E009C810B  0x8C3E134C5C6799EE  0x630E88BC4361AEE4  0x1004A37EAECC10A3\n"
+               "# Empty: each player gets one of these, picked from their id.\n"
+               "player_model = " << g_cfg.playerModel << "\n\n"
+               "# The game's own passers-by and traffic (off: only the players and their vehicles,\n"
+               "# everything the same for everyone).\n"
+               "ambient_peds = " << (g_cfg.ambient ? "on" : "off") << "\n\n"
+               "# The story: missions, their icons on the map, random events and the police (off for multiplayer).\n"
+               "story = " << (g_cfg.story ? "on" : "off") << "\n\n"
+               "# More game scripts to stop on every player's game, by name, comma separated (see vi-mp-game.log\n"
+               "# for the names running).\n"
+               "block_scripts = " << g_cfg.blockScripts << "\n\n"
                "# The line under the name in the server list (empty: the motd).\n"
                "description = " << g_cfg.description << "\n\n"
                "# The server's country, two letters (FR, BE, CH, CA, US...): its flag in the list\n"
@@ -231,7 +265,7 @@ namespace
                "# The loading screen players see while their game starts. A picture (.jpg or\n"
                "# .png, at most 8 MB) and a music (.mp3, at most 30 MB): files beside\n"
                "# Launch Server.exe (or full paths). VI-MP downloads them once. Empty: the defaults,\n"
-               "# loading\\default.png and loading\\default.mp3 (VI-MP's own when they are missing).\n"
+               "# loading\\default.jpg and loading\\default.mp3 (VI-MP's own when they are missing).\n"
                "loading_image = " << g_cfg.loadingImage << "\n"
                "loading_music = " << g_cfg.loadingMusic << "\n"
                "# A line under the server's name, and the server's Discord invite.\n"
@@ -345,6 +379,11 @@ namespace
             if (k == "name") g_cfg.name = v;
             else if (k == "motd") g_cfg.motd = v;
             else if (k == "description") g_cfg.description = v;
+            else if (k == "spawn") g_cfg.spawn = v;
+            else if (k == "player_model") g_cfg.playerModel = v;
+            else if (k == "ambient_peds") g_cfg.ambient = v == "on" || v == "1" || v == "true";
+            else if (k == "story") g_cfg.story = v == "on" || v == "1" || v == "true";
+            else if (k == "block_scripts") g_cfg.blockScripts = v;
             else if (k == "country") g_cfg.country = v.substr(0, 2);
             else if (k == "mode") g_cfg.mode = v;
             else if (k == "port") g_cfg.port = std::atoi(v.c_str());
@@ -353,7 +392,7 @@ namespace
             else if (k == "public") g_cfg.listed = v == "1" || v == "true" || v == "on" || v == "yes";
             else if (k == "discord_required") g_cfg.discordRequired = v == "1" || v == "true" || v == "on";
             else if (k == "discord_client_id") g_cfg.discordClientId = v;
-            else if (k == "master_list") g_cfg.masterUrl = v;
+            else if (k == "master_list") g_cfg.masterUrl = v == "http://127.0.0.1:30110" ? std::string("http://93.113.206.32:30110") : v;   // the old default: the public list
             else if (k == "master") g_cfg.master = v == "1" || v == "true" || v == "on" || v == "yes";
             else if (k == "loading_image") g_cfg.loadingImage = v;
             else if (k == "loading_music") g_cfg.loadingMusic = v;
@@ -460,9 +499,9 @@ namespace
 
     void ReadLoadingAssets()
     {
-        // Empty: the defaults beside Launch Server.exe (loading\default.png, loading\default.mp3), when there.
+        // Empty: the defaults beside Launch Server.exe (loading\default.jpg, loading\default.mp3), when there.
         std::error_code ec;
-        const std::string image = !g_cfg.loadingImage.empty() ? g_cfg.loadingImage : fs::exists(ExeDir() / "loading" / "default.png", ec) ? "loading/default.png" : "";
+        const std::string image = !g_cfg.loadingImage.empty() ? g_cfg.loadingImage : fs::exists(ExeDir() / "loading" / "default.jpg", ec) ? "loading/default.jpg" : "";
         const std::string music = !g_cfg.loadingMusic.empty() ? g_cfg.loadingMusic : fs::exists(ExeDir() / "loading" / "default.mp3", ec) ? "loading/default.mp3" : "";
         g_loadingImage = ReadAsset(image, 8u << 20, "picture");
         g_loadingMusic = ReadAsset(music, 30u << 20, "music");
@@ -499,6 +538,7 @@ namespace
 
     // A lobby connection that has joined: its id and session token for its game (SESSION).
     std::string PublicId();
+    std::string WorldLine();
     void Joined(Client& c)
     {
         c.joined = true;
@@ -579,11 +619,36 @@ namespace
         }
         if (fields < 5 || fields > 16)
             return;
+        float x = 0, y = 0;
+        sscanf_s(arg.c_str(), "%f\t%f", &x, &y);
+        // Interest areas (many players): a move goes at full rate (20 Hz) to the players within
+        // kNear metres, once a second to the others (they still see where everyone is, coarsely).
+        constexpr float kNear = 400.0f;
+        const std::string line = "POS\t" + std::to_string(c.id) + "\t" + c.name + "\t" + arg;
+        const unsigned long long now = GetTickCount64();
+        std::vector<std::shared_ptr<Client>> to;
         {
             std::lock_guard<std::mutex> l(g_lock);
             c.lastPos = arg;
+            c.px = x;
+            c.py = y;
+            c.placed = true;
+            for (auto& o : g_clients)
+            {
+                if (!o->game || o->id == c.id)
+                    continue;
+                const float dx = o->px - x, dy = o->py - y;
+                const bool closeBy = !o->placed || dx * dx + dy * dy <= kNear * kNear;
+                unsigned long long& last = o->farSent[c.id];
+                if (closeBy || now - last >= 1000)
+                {
+                    last = now;
+                    to.push_back(o);
+                }
+            }
         }
-        BroadcastGames("POS\t" + std::to_string(c.id) + "\t" + c.name + "\t" + arg, c.id);
+        for (auto& o : to)
+            Send(*o, line);
     }
 
     int JoinedCount()
@@ -813,6 +878,79 @@ namespace
 
     // This server's salt for the PC hashes (server.id beside the exe, made once).
     std::string g_salt;
+    // WORLD <x> <y> <z> <heading> <model key hex>: the arrival point and the players' model, for the game.
+    unsigned long long ModelKeyOf(const std::string& name)
+    {
+        // A model's key: MurmurHash3 x64 128 (seed 0) of its lower-case name, low half, as the game keys them.
+        if (name.rfind("0x", 0) == 0 || name.rfind("0X", 0) == 0)
+            return std::strtoull(name.c_str() + 2, nullptr, 16);
+        std::string d;
+        for (const char ch : name)
+            d += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const auto rotl = [](unsigned long long x, int r) { return (x << r) | (x >> (64 - r)); };
+        const auto fmix = [](unsigned long long k) {
+            k ^= k >> 33;
+            k *= 0xff51afd7ed558ccdull;
+            k ^= k >> 33;
+            k *= 0xc4ceb9fe1a85ec53ull;
+            k ^= k >> 33;
+            return k;
+        };
+        const unsigned long long c1 = 0x87c37b91114253d5ull, c2 = 0x4cf5ad432745937full;
+        unsigned long long h1 = 0, h2 = 0;
+        const std::size_t len = d.size(), blocks = len / 16;
+        const auto* data = reinterpret_cast<const unsigned char*>(d.data());
+        for (std::size_t i = 0; i < blocks; ++i)
+        {
+            unsigned long long k1, k2;
+            memcpy(&k1, data + i * 16, 8);
+            memcpy(&k2, data + i * 16 + 8, 8);
+            k1 *= c1; k1 = rotl(k1, 31); k1 *= c2; h1 ^= k1;
+            h1 = rotl(h1, 27); h1 += h2; h1 = h1 * 5 + 0x52dce729;
+            k2 *= c2; k2 = rotl(k2, 33); k2 *= c1; h2 ^= k2;
+            h2 = rotl(h2, 31); h2 += h1; h2 = h2 * 5 + 0x38495ab5;
+        }
+        const unsigned char* tail = data + blocks * 16;
+        unsigned long long k1 = 0, k2 = 0;
+        switch (len & 15)
+        {
+        case 15: k2 ^= static_cast<unsigned long long>(tail[14]) << 48; [[fallthrough]];
+        case 14: k2 ^= static_cast<unsigned long long>(tail[13]) << 40; [[fallthrough]];
+        case 13: k2 ^= static_cast<unsigned long long>(tail[12]) << 32; [[fallthrough]];
+        case 12: k2 ^= static_cast<unsigned long long>(tail[11]) << 24; [[fallthrough]];
+        case 11: k2 ^= static_cast<unsigned long long>(tail[10]) << 16; [[fallthrough]];
+        case 10: k2 ^= static_cast<unsigned long long>(tail[9]) << 8; [[fallthrough]];
+        case 9: k2 ^= static_cast<unsigned long long>(tail[8]); k2 *= c2; k2 = rotl(k2, 33); k2 *= c1; h2 ^= k2; [[fallthrough]];
+        case 8: k1 ^= static_cast<unsigned long long>(tail[7]) << 56; [[fallthrough]];
+        case 7: k1 ^= static_cast<unsigned long long>(tail[6]) << 48; [[fallthrough]];
+        case 6: k1 ^= static_cast<unsigned long long>(tail[5]) << 40; [[fallthrough]];
+        case 5: k1 ^= static_cast<unsigned long long>(tail[4]) << 32; [[fallthrough]];
+        case 4: k1 ^= static_cast<unsigned long long>(tail[3]) << 24; [[fallthrough]];
+        case 3: k1 ^= static_cast<unsigned long long>(tail[2]) << 16; [[fallthrough]];
+        case 2: k1 ^= static_cast<unsigned long long>(tail[1]) << 8; [[fallthrough]];
+        case 1: k1 ^= static_cast<unsigned long long>(tail[0]); k1 *= c1; k1 = rotl(k1, 31); k1 *= c2; h1 ^= k1; break;
+        default: break;
+        }
+        h1 ^= len; h2 ^= len;
+        h1 += h2; h2 += h1;
+        h1 = fmix(h1); h2 = fmix(h2);
+        h1 += h2;
+        return h1;
+    }
+    std::string WorldLine()
+    {
+        float x = 0, y = 0, z = 0, h = 0;
+        std::istringstream(g_cfg.spawn) >> x >> y >> z >> h;
+        char line[160];
+        snprintf(line, sizeof(line), "WORLD\t%.2f\t%.2f\t%.2f\t%.3f\t%llx\t%d\t%d\t", x, y, z, h, g_cfg.playerModel.empty() ? 0ull : ModelKeyOf(Trim(g_cfg.playerModel)),
+                 g_cfg.ambient ? 1 : 0, g_cfg.story ? 1 : 0);
+        std::string scripts = g_cfg.blockScripts;
+        for (char& ch : scripts)
+            if (ch == '\t' || ch == '\r' || ch == '\n')
+                ch = ' ';
+        return line + scripts.substr(0, 1000);
+    }
+
     // The server's public id (16 hex digits, from server.id but not revealing it): VI-MP's cache folder for it.
     std::string PublicId()
     {
@@ -880,6 +1018,21 @@ namespace
         return line.rfind("INFO\t", 0) == 0 ? line : std::string();
     }
 
+    // The master list's bans: banned_servers.txt beside Launch Server.exe, one "ip" or "ip:port" a line
+    // (# comments). Read at each heartbeat, so an edit applies at once; a banned server is never listed.
+    bool MasterBanned(const std::string& ip, int port)
+    {
+        std::ifstream in(ExeDir() / "banned_servers.txt");
+        const std::string full = ip + ":" + std::to_string(port);
+        for (std::string line; std::getline(in, line);)
+        {
+            line = Trim(line.substr(0, line.find('#')));
+            if (!line.empty() && (line == ip || line == full))
+                return true;
+        }
+        return false;
+    }
+
     // One HTTP request: POST /heartbeat (port) -> "OK" when the server answers INFO;
     // GET /list -> one line per server seen in the last 3 minutes:
     // "S\t<address>\t<name>\t<mode>\t<players>\t<max>\t<open|password>".
@@ -917,8 +1070,10 @@ namespace
             if (first.rfind("POST /heartbeat ", 0) == 0)
             {
                 const int port = std::atoi(FormValue(body, "port").c_str());
-                const std::string info = port > 0 && port < 65536 ? ProbeInfo(peer, port) : std::string();
-                if (info.empty())
+                const std::string info = port > 0 && port < 65536 && !MasterBanned(peer, port) ? ProbeInfo(peer, port) : std::string();
+                if (MasterBanned(peer, port))
+                    answer = "FAIL\tthis server is banned from the VI-MP server list (it does not respect the terms)";
+                else if (info.empty())
                     answer = "FAIL\tyour server does not answer on " + peer + ":" + std::to_string(port) + " (open the port in your router and firewall)";
                 else
                 {
@@ -1403,11 +1558,36 @@ namespace
                         goto done;
                     }
                     Log(c->name + ": game connected from " + c->address);
+                    Send(*c, WorldLine());
                     continue;
                 }
                 if (cmd == "POS" && c->game)
                 {
                     RelayPos(*c, arg);
+                    continue;
+                }
+                // HIT <victim id> <damage>: this game hurt the victim's copy; the victim's game takes it
+                // (HURT <attacker id> <damage>). Damage capped, a hundred hits a second at most.
+                if (cmd == "HIT" && c->game)
+                {
+                    int victim = 0, damage = 0;
+                    if (sscanf_s(arg.c_str(), "%d\t%d", &victim, &damage) == 2 && victim != c->id && damage > 0)
+                    {
+                        const ULONGLONG now = GetTickCount64();
+                        if (now - c->hitWindow > 1000)
+                            c->hitWindow = now, c->hits = 0;
+                        if (++c->hits <= 100)
+                        {
+                            std::vector<std::shared_ptr<Client>> all;
+                            {
+                                std::lock_guard<std::mutex> l(g_lock);
+                                all = g_clients;
+                            }
+                            for (auto& v : all)
+                                if (v->game && v->id == victim)
+                                    Send(*v, "HURT\t" + std::to_string(c->id) + "\t" + std::to_string(damage > 500 ? 500 : damage));
+                        }
+                    }
                     continue;
                 }
                 if (cmd == "ADMIN" && c->game)
@@ -1430,7 +1610,7 @@ namespace
                 if (cmd == "HELLO" && !helloed)
                 {
                     helloed = true;
-                    // HELLO <protocol> <name> [<password>]
+                    // HELLO <protocol> <name> [<password>] [<VI-MP's version>]
                     std::vector<std::string> f;
                     for (std::size_t from = 0;;)
                     {
@@ -1443,6 +1623,26 @@ namespace
                     c->name = Clean(f.size() > 1 ? f[1] : f[0], 24);
                     if (c->name.empty())
                         c->name = "Player";
+                    // The same VI-AIO version on both sides, else refused, saying which side to update.
+                    {
+                        const std::string theirs = f.size() > 3 ? Trim(f[3]) : std::string();
+                        const std::string ours = VI_VERSION_STR;
+                        if (theirs != ours)
+                        {
+                            const auto parts = [](const std::string& v) {
+                                int a = 0, b = 0, d = 0;
+                                sscanf(v.c_str(), "%d.%d.%d", &a, &b, &d);
+                                return a * 1000000 + b * 1000 + d;
+                            };
+                            const bool clientOld = theirs.empty() || parts(theirs) < parts(ours);
+                            Send(*c, std::string("KICK\tVersion mismatch: this server runs VI-AIO ") + ours + ", you have " + (theirs.empty() ? std::string("an older one") : theirs) +
+                                         (clientOld ? ". Update VI-AIO to join." : ". The server must be updated: tell its owner.") +
+                                         "  /  Versions différentes : ce serveur est en VI-AIO " + ours + ", vous avez " + (theirs.empty() ? std::string("une version plus ancienne") : theirs) +
+                                         (clientOld ? ". Mettez VI-AIO à jour pour rejoindre." : ". Le serveur doit être mis à jour : prévenez son propriétaire."));
+                            Log(c->name + " from " + c->address + ": refused, version " + (theirs.empty() ? "older" : theirs) + " (server " + ours + ")");
+                            goto done;
+                        }
+                    }
                     if (!g_cfg.password.empty() && (f.size() < 3 || f[2] != g_cfg.password))
                     {
                         Send(*c, "KICK\tWrong or missing password (address: password@ip:port).");
