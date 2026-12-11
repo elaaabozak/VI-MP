@@ -31,3 +31,5 @@ Compiler le serveur seul : Visual Studio 2022, puis `cmake -S . -B build` et `cm
 ## License
 
 GNU GPL v3 or later (`LICENSE`).
+
+
