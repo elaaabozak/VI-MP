@@ -86,18 +86,25 @@ namespace social
                 continue;
             const std::string id = std::to_string(u->Id());
             std::wstring status = StatusWord(u->Status());
+            std::wstring server;   // a VI-MP server they play on (their party: "vimp:<address>")
             if (const std::optional<discordpp::Activity> a = u->GameActivity())
+            {
                 status += L"  \x2022  " + Widen(a->Name() + (a->Details() ? " - " + *a->Details() : std::string()) + (a->State() ? " | " + *a->State() : std::string()));
+                if (const std::optional<discordpp::ActivityParty> p = a->Party(); p && p->Id().rfind("vimp:", 0) == 0)
+                    server = Widen(p->Id().substr(5));
+            }
             const auto mine = std::find_if(g_friends.begin(), g_friends.end(), [&](const Friend& f) { return f.id == id; });
             if (mine != g_friends.end())
             {
                 mine->status = status;   // added by hand too: keeps its place, gains the Discord status
+                mine->server = server;
                 continue;
             }
             Friend f{ id, Widen(u->DisplayName()), u->Avatar().value_or(std::string()) };
             f.discord = true;
             f.online = u->Status() != discordpp::StatusType::Offline;
             f.status = status;
+            f.server = server;
             g_friends.push_back(std::move(f));
             FetchAvatar(id, u->Avatar().value_or(std::string()));
         }
@@ -114,6 +121,10 @@ namespace social
     }
 
     // "VI-MP | <server> | <n> players" (or "In the menus") on the player's Discord profile.
+    // The Rich Presence picture: the key of the art asset uploaded in the Discord app.
+    constexpr const char* kLargeImage =
+        "cwuxhueakngsjp8kahd3w9ojew6pebamdkeqpjdrt5bs9ucqdsqap1xosea2jekzuyjpydyu3sxmjpaoa7hghjpmlkhqtdwewf_fcavxktjhgbfs2lreslfvrjyggauqhngbz0eibgyse1gkprhtzxma8akxxfc90wx09xvugkyl8aen-4s6qxbncbdk-zd6";
+
     void Presence(const std::wstring& server, int players, int maxPlayers)
     {
         if (!g_ready)
@@ -126,9 +137,29 @@ namespace social
         else
         {
             a.SetDetails(Narrow(server));
-            a.SetState(std::to_string(players) + (maxPlayers > 0 ? " / " + std::to_string(maxPlayers) : std::string()) + " " +
-                       Narrow(T(L"players", L"joueurs")));
+            a.SetState(Narrow(T(L"On a server", L"Sur un serveur")));
+            // The party: "(players of slots)" on Discord; its id and join secret carry the server's
+            // address, so friends join from Discord ("Join") or from VI-MP's friend list.
+            discordpp::ActivityParty party;
+            const std::string address = Narrow(g_mpServer);
+            const bool reachable = !address.empty() && address.rfind("127.", 0) != 0 && address.rfind("localhost", 0) != 0;
+            party.SetId("vimp:" + (reachable ? address : std::string("local")));
+            party.SetCurrentSize(std::max(1, players));
+            party.SetMaxSize(std::max(std::max(1, players), maxPlayers > 0 ? maxPlayers : 32));
+            party.SetPrivacy(discordpp::ActivityPartyPrivacy::Public);
+            a.SetParty(party);
+            if (reachable)
+            {
+                discordpp::ActivitySecrets secrets;
+                secrets.SetJoin("vimp:" + address);
+                a.SetSecrets(secrets);
+            }
         }
+        // VI-MP's picture (the art asset uploaded in the Discord app: Rich Presence > Art Assets).
+        discordpp::ActivityAssets assets;
+        assets.SetLargeImage(std::string(kLargeImage));
+        assets.SetLargeText(std::string("VI-MP"));
+        a.SetAssets(assets);
         discordpp::ActivityTimestamps t;
         t.SetStart(static_cast<uint64_t>(time(nullptr)) * 1000);
         a.SetTimestamps(t);
@@ -243,6 +274,14 @@ namespace social
         g_started = true;
         g_client = std::make_unique<discordpp::Client>();
         g_client->SetApplicationId(kAppId);
+        // "Join" on a friend's VI-MP activity in Discord: its secret is "vimp:<address>"; VI-MP joins it.
+        g_client->SetActivityJoinCallback([](std::string secret) {
+            if (secret.rfind("vimp:", 0) == 0 && secret.size() > 5)
+            {
+                g_pendingJoin = Widen(secret.substr(5));
+                Log(L"join from Discord: " + g_pendingJoin);
+            }
+        });
         g_client->AddLogCallback([](std::string message, discordpp::LoggingSeverity severity) {
             if (severity >= discordpp::LoggingSeverity::Warning)
                 Log(Widen(message));

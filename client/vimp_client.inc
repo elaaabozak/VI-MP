@@ -152,6 +152,17 @@
             out << Narrow(address) << '\t' << Narrow(name) << "\n";
     }
 
+    int JoinedSlots()
+    {
+        for (const ServerRow& r : g_servers)
+            if (_wcsicmp(r.address.c_str(), g_mpServer.c_str()) == 0 && r.maxPlayers > 0)
+                return r.maxPlayers;
+        for (const ServerRow& r : ReadRecents())
+            if (_wcsicmp(r.address.c_str(), g_mpServer.c_str()) == 0 && r.maxPlayers > 0)
+                return r.maxPlayers;
+        return 0;
+    }
+
     void LoadServers()
     {
         ++g_serverGen;
@@ -719,7 +730,7 @@
             }
             g_net = s;
             PostLine("SERVERADDR\t" + Narrow(host) + ":" + Narrow(port));
-            NetSend(L"HELLO\t1\t" + g_playerName + (password.empty() ? L"" : L"\t" + password));
+            NetSend(L"HELLO\t1\t" + g_playerName + L"\t" + password + L"\t" + VI_VERSION_WSTR);   // the server refuses another version
             std::string buffer;
             std::vector<char> chunk(64 * 1024);   // big lines too: a server's loading screen files (ASSETDATA)
             for (int n; (n = recv(s, chunk.data(), static_cast<int>(chunk.size()), 0)) > 0;)
@@ -956,8 +967,10 @@
 
     void MenuMusicVolume()
     {
+        // The ear hears loudness on a curve: 1000 x (percent / 100) ^ 1.5 (5 % is low, 1 % barely heard).
+        const int level = static_cast<int>(1000.0 * pow(g_menuMusicVol / 100.0, 1.5) + 0.5);   // 0..1000
         if (g_menuMusicPlaying)
-            mciSendStringW((L"setaudio vimpmenu volume to " + std::to_wstring(g_menuMusicVol * 10)).c_str(), nullptr, 0, nullptr);
+            mciSendStringW((L"setaudio vimpmenu volume to " + std::to_wstring(level)).c_str(), nullptr, 0, nullptr);
     }
 
     // Plays it when it is on, VI-MP's window shows its menus and no game runs; stops it otherwise.
@@ -1359,8 +1372,12 @@
         bool discord = false;     // a Discord friend (Social SDK): not saved, not removed here
         bool online = false;      // Discord says online (Social SDK)
         std::wstring status;      // Discord's status and game, if the Social SDK is linked
+        std::wstring server;      // the VI-MP server they play on (their Discord activity's party), else empty
     };
     std::vector<Friend> g_friends;
+    std::wstring g_pendingJoin;
+    // The joined server's slots (its INFO, from the lists), 0 when unknown.
+    int JoinedSlots();   // a server to join, asked from Discord ("Join" on a friend's activity)
 
     fs::path FriendsJson() { return ConfigFile(L"friends.json"); }
 
@@ -2088,7 +2105,7 @@
         const wchar_t* labels[2] = { T(L"PLAY ONLINE", L"JOUER EN LIGNE"), T(L"HOST", L"HÉBERGER") };
         const wchar_t* subs[2] = { T(L"The server list: join your friends.", L"La liste des serveurs : rejoignez vos amis."),
                                    T(L"Start your server on this PC and join it.", L"Lancez votre serveur sur ce PC et rejoignez-le.") };
-        static const float fx[2] = { 0.3f, 0.8f }, fy[2] = { 0.45f, 0.4f }, zoom[2] = { 1.5f, 1.9f };
+        static const float fx[2] = { 0.5f, 0.35f }, fy[2] = { 0.5f, 0.4f }, zoom[2] = { 1.0f, 1.05f };
         for (int pass = 0; pass < 2; ++pass)   // the focused one last, over the other
         {
             const int i = pass == 0 ? 1 - g_cardFocus : g_cardFocus;
@@ -2135,8 +2152,8 @@
         PlainText(dc, text, RECT{ g_accField.left + 12, g_accField.top, g_accField.right - 8, g_accField.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kWhite);
         RECT note{ fx, g_accField.bottom + 12, g_accField.right, g_accField.bottom + 110 };
         SetTextColor(dc, kMuted);
-        DrawTextW(dc, T(L"Letters, digits, _ and -, 16 at most. It is the name the players see in game and in the chat; saved as you type.",
-                        L"Lettres, chiffres, _ et -, 16 au plus. C'est le nom que les joueurs voient en jeu et dans le chat ; enregistré dès la saisie."),
+        DrawTextW(dc, T(L"Letters, digits, spaces, _ and -, 20 at most. It is the name the players see in game and in the chat; saved as you type.",
+                        L"Lettres, chiffres, espaces, _ et -, 20 au plus. C'est le nom que les joueurs voient en jeu et dans le chat ; enregistré dès la saisie."),
                   -1, &note, DT_LEFT | DT_WORDBREAK);
         // Side: the picture.
         Panel(dc, g_side);
@@ -2221,7 +2238,7 @@
                 SelectObject(dc, g_font.icon);
                 PlainText(dc, L"\xE711", rm, DT_CENTER | DT_VCENTER | DT_SINGLELINE, rmHot ? kWhite : kMuted);
             }
-            if (seen && !seen->address.empty())
+            if ((seen && !seen->address.empty()) || !f.server.empty())
             {
                 const RECT join{ r.right - 170, r.top + 8, r.right - 54, r.bottom - 8 };
                 g_friendJoin[i] = join;

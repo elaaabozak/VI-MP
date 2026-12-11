@@ -25,7 +25,7 @@ namespace admin
     struct Row { int id; std::string name; float x, y, z, distance; };
     std::vector<Row> g_rows;           // the players, refreshed by the fiber
 
-    struct Order { int kind; int target; UINT64 model; };   // 1 teleport, 2 vehicle
+    struct Order { int kind; int target; UINT64 model; };   // 1 teleport, 2 vehicle, 3 clear
     std::deque<Order> g_orders;
 
     // Vehicles VISE's catalog verified (MurmurHash3 model keys), V picks the next one.
@@ -424,7 +424,13 @@ namespace admin
         }
         if (cmd == L"help")
         {
-            Say(L"/players   /tp <id or name>   /car [model]   /kick <id> [reason]   /ban <id> [reason]");
+            Say(L"/players   /clear   /tp <id or name>   /car [model]   /kick <id> [reason]   /ban <id> [reason]");
+            return;
+        }
+        if (cmd == L"clear")
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            g_orders.push_back({ 3, 0, 0 });
             return;
         }
         if (cmd == L"players")
@@ -546,6 +552,52 @@ namespace admin
             Say(L"The game refused the vehicle (status " + std::to_wstring(status) + L").");
     }
 
+    // A vehicle of the given model exactly at a place (another player's), for the sync: true when asked.
+    bool SubmitVehicleAt(UINT64 model, float x, float y, float z, float heading)
+    {
+        struct alignas(16) Request
+        {
+            UINT64 model;
+            UINT32 randomType, reserved0;
+            void* variation;
+            UINT32 variationHash;
+            INT32 region;
+            float position[4];
+            float heading, groundOffset;
+            UINT8 flags[0x18];
+            float tuning, placementRadius;
+            UINT64 reserved1;
+            UINT32 modCapacity, modCount;
+            UINT32* mods;
+            UINT32 inlineMods[9];
+            UINT32 reserved2[3];
+            float rotation[4];
+            UINT32 scriptHash;
+            INT32 sourceIndex;
+            float extraTuning;
+            UINT32 reserved3;
+        };
+        static_assert(sizeof(Request) == 0xC0, "the game's vehicle request");
+        if (!g_base)
+            return false;
+        Request req{};
+        req.model = model;
+        req.region = -1;
+        req.position[0] = x;
+        req.position[1] = y;
+        req.position[2] = z + 0.3f;
+        req.heading = heading;
+        req.flags[0x3A - 0x38] = 1;
+        req.flags[0x45 - 0x38] = 1;
+        req.placementRadius = 1.0f;
+        req.modCapacity = 9;
+        req.mods = req.inlineMods;
+        req.sourceIndex = -1;
+        int status = -1;
+        const UINT32 id = SubmitGuarded(&req, &status);
+        return status == 5 && id != 0xFFFFFFFF;
+    }
+
     void Tick(const Entity& me, const Vector3& p)
     {
         // The player list for the menu (others, by distance).
@@ -584,6 +636,11 @@ namespace admin
                     continue;
                 invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), me, Vector3{ it->x + 1.5f, it->y, it->z + 0.3f, 0 }, false, false, 0, -1.0f);
                 Say(L"Teleported to " + W(it->name) + L".");
+            }
+            else if (o.kind == 3)
+            {
+                const int n = ClearParked(p, 50.0f);
+                Say(std::to_wstring(n) + L" vehicle(s) cleared within 50 m.");
             }
             else if (o.kind == 2)
             {
