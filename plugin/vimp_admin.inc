@@ -239,8 +239,27 @@ namespace admin
         case WM_ERASEBKGND:
             return 1;
         case WM_TIMER:
+        {
+            // Only over the game: when another program comes in front (Discord, a browser, the
+            // desktop), the menu hides; it shows again when the game (or the menu) is in front.
+            bool open;
+            {
+                std::lock_guard<std::mutex> l(g_lock);
+                open = g_open;
+            }
+            DWORD front = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &front);
+            const bool ours = front == GetCurrentProcessId();
+            if (open && !ours && IsWindowVisible(hwnd))
+                ShowWindow(hwnd, SW_HIDE);
+            else if (open && ours && !IsWindowVisible(hwnd))
+            {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
+        }
         case WM_KEYDOWN:
         {
             bool console;

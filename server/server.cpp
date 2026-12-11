@@ -11,7 +11,7 @@
 //                      AUTHOK <discord name>         AUTHFAIL <reason>
 //                      PLAYERS <name> <name> ...     PROFILES <name>|<discord id>|<avatar> ...
 //                      CHAT <from> <text>            KICK <reason>                PONG
-//                      INFO <players> <max> <name> <mode> <open|password> <discord ids, comma separated>
+//                      INFO <players> <max> <name> <mode> <open|password> <discord ids, comma separated> <description> <country>
 //                      SESSION <token> <id>          (after WELCOME: the token the game shows with GAME)
 // In game (VI-MP.asi, its own connection, ~20 lines a second):
 //   game -> server     GAME <token>                  first line, the lobby's session token
@@ -74,9 +74,11 @@ namespace
 
     struct Config
     {
-        std::string name = "VI-MP server";
+        std::string name = "VI-MP Server";
         std::string motd = "Welcome!";
         std::string mode = "Free roam";
+        std::string description = "This is a VI-MP Custom Server";   // the line under the name in the server list
+        std::string country;       // two letters (FR, BE, US...): its flag in the list (empty: a white flag, not set)
         int port = 30120;
         int maxPlayers = 32;
         std::string password;          // empty: anyone may join
@@ -89,7 +91,7 @@ namespace
         int masterPort = 30110;      // where it answers as the master list
         // What players see while their game loads (VI-MP's loading screen): a picture and a music of
         // this server's (files beside Launch Server.exe), a line and the server's Discord invite.
-        std::string loadingImage, loadingMusic, loadingText, discordLink;
+        std::string loadingImage = "loading/default.png", loadingMusic = "loading/default.mp3", loadingText, discordLink;
         // Staff by Discord id: admins get the whole admin menu in game (teleport, vehicles);
         // moderators teleport only (kick and ban: the console, for now).
         std::vector<std::string> admins, moderators;
@@ -196,6 +198,11 @@ namespace
                "motd = " << g_cfg.motd << "\n\n"
                "# The game mode shown in the server list.\n"
                "mode = " << g_cfg.mode << "\n\n"
+               "# The line under the name in the server list (empty: the motd).\n"
+               "description = " << g_cfg.description << "\n\n"
+               "# The server's country, two letters (FR, BE, CH, CA, US...): its flag in the list\n"
+               "# (empty: a white flag, the country is not set).\n"
+               "country = " << g_cfg.country << "\n\n"
                "# The TCP port players connect to (default 30120). Open/forward it in your\n"
                "# router and firewall so friends can join over the Internet.\n"
                "port = " << g_cfg.port << "\n\n"
@@ -223,7 +230,8 @@ namespace
                "master_port = " << g_cfg.masterPort << "\n\n"
                "# The loading screen players see while their game starts. A picture (.jpg or\n"
                "# .png, at most 8 MB) and a music (.mp3, at most 30 MB): files beside\n"
-               "# Launch Server.exe (or full paths). VI-MP downloads them once. Empty: VI-MP's own.\n"
+               "# Launch Server.exe (or full paths). VI-MP downloads them once. Empty: the defaults,\n"
+               "# loading\\default.png and loading\\default.mp3 (VI-MP's own when they are missing).\n"
                "loading_image = " << g_cfg.loadingImage << "\n"
                "loading_music = " << g_cfg.loadingMusic << "\n"
                "# A line under the server's name, and the server's Discord invite.\n"
@@ -336,6 +344,8 @@ namespace
             const std::string k = Trim(line.substr(0, eq)), v = Trim(line.substr(eq + 1));
             if (k == "name") g_cfg.name = v;
             else if (k == "motd") g_cfg.motd = v;
+            else if (k == "description") g_cfg.description = v;
+            else if (k == "country") g_cfg.country = v.substr(0, 2);
             else if (k == "mode") g_cfg.mode = v;
             else if (k == "port") g_cfg.port = std::atoi(v.c_str());
             else if (k == "max_players") g_cfg.maxPlayers = std::max(1, std::atoi(v.c_str()));
@@ -450,8 +460,12 @@ namespace
 
     void ReadLoadingAssets()
     {
-        g_loadingImage = ReadAsset(g_cfg.loadingImage, 8u << 20, "picture");
-        g_loadingMusic = ReadAsset(g_cfg.loadingMusic, 30u << 20, "music");
+        // Empty: the defaults beside Launch Server.exe (loading\default.png, loading\default.mp3), when there.
+        std::error_code ec;
+        const std::string image = !g_cfg.loadingImage.empty() ? g_cfg.loadingImage : fs::exists(ExeDir() / "loading" / "default.png", ec) ? "loading/default.png" : "";
+        const std::string music = !g_cfg.loadingMusic.empty() ? g_cfg.loadingMusic : fs::exists(ExeDir() / "loading" / "default.mp3", ec) ? "loading/default.mp3" : "";
+        g_loadingImage = ReadAsset(image, 8u << 20, "picture");
+        g_loadingMusic = ReadAsset(music, 30u << 20, "music");
     }
 
     std::string Base64(const char* data, std::size_t size)
@@ -484,16 +498,19 @@ namespace
     }
 
     // A lobby connection that has joined: its id and session token for its game (SESSION).
+    std::string PublicId();
     void Joined(Client& c)
     {
         c.joined = true;
         if (!c.id)
             c.id = ++g_nextId;
         c.session = RandomHex();
-        Send(c, "WELCOME\t" + g_cfg.name + "\t" + g_cfg.motd);
+        Send(c, "WELCOME\t" + g_cfg.name + "\t" + g_cfg.motd + "\t" + PublicId());
         Send(c, "SESSION\t" + c.session + "\t" + std::to_string(c.id));
-        // LOADING <picture hash> <music hash> <line> <Discord>: VI-MP asks for the files it lacks (ASSET).
-        Send(c, "LOADING\t" + g_loadingImage.hash + "\t" + g_loadingMusic.hash + "\t" + g_cfg.loadingText + "\t" + g_cfg.discordLink);
+        // LOADING <picture hash> <music hash> <line> <Discord> <picture bytes> <music bytes>: VI-MP asks
+        // for the files it lacks (ASSET), and shows how much of them has arrived.
+        Send(c, "LOADING\t" + g_loadingImage.hash + "\t" + g_loadingMusic.hash + "\t" + g_cfg.loadingText + "\t" + g_cfg.discordLink + "\t" +
+                    std::to_string(g_loadingImage.bytes.size()) + "\t" + std::to_string(g_loadingMusic.bytes.size()));
     }
 
     // The resources may refuse a player (playerConnecting); then KICK with their reason.
@@ -796,6 +813,16 @@ namespace
 
     // This server's salt for the PC hashes (server.id beside the exe, made once).
     std::string g_salt;
+    // The server's public id (16 hex digits, from server.id but not revealing it): VI-MP's cache folder for it.
+    std::string PublicId()
+    {
+        unsigned long long h = 1469598103934665603ull;
+        for (const char ch : "vimp-public-id:" + g_salt)
+            h = (h ^ static_cast<unsigned char>(ch)) * 1099511628211ull;
+        char out[17];
+        snprintf(out, sizeof(out), "%016llx", h);
+        return out;
+    }
     void LoadSalt()
     {
         std::ifstream in(ExeDir() / "server.id");
@@ -973,6 +1000,24 @@ namespace
         return nullptr;
     }
 
+    // A player's id from "<id>" or their name (case ignored): 0 when none.
+    int PlayerId(const std::string& who)
+    {
+        if (!who.empty() && who.find_first_not_of("0123456789") == std::string::npos && who.size() < 10)
+            return std::atoi(who.c_str());
+        std::string want = who;
+        std::transform(want.begin(), want.end(), want.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        std::lock_guard<std::mutex> l(g_lock);
+        for (auto& c : g_clients)
+        {
+            std::string name = c->name;
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            if (!c->game && c->joined && name == want)
+                return c->id;
+        }
+        return 0;
+    }
+
     std::string OneLine(std::string s)
     {
         for (char& ch : s)
@@ -1035,6 +1080,12 @@ namespace
                 c->dropReason = OneLine(reason);
                 Send(*c, "KICK\t" + c->dropReason);
                 shutdown(c->socket, SD_BOTH);
+            }
+            // Its game too: VI-MP.asi closes the game with the reason (no silent reconnect).
+            if (const auto g = FindPlayer(id, true))
+            {
+                Send(*g, "KICK\t" + OneLine(reason));
+                shutdown(g->socket, SD_BOTH);
             }
         }
         void ClientEvent(int target, const std::string& name, const std::string& argsJson) override
@@ -1199,7 +1250,7 @@ namespace
             const std::string who = arg.substr(0, arg.find(' '));
             const std::string reason = arg.size() > who.size() ? Trim(arg.substr(who.size())) : std::string();
             std::string discordId = who, name, ip, hw1, hw2;
-            const auto c = who.size() < 10 ? FindPlayer(std::atoi(who.c_str())) : nullptr;
+            const auto c = who.size() < 10 || who.find_first_not_of("0123456789") != std::string::npos ? FindPlayer(PlayerId(who)) : nullptr;
             if (c)
             {
                 discordId = c->discordId;
@@ -1260,8 +1311,9 @@ namespace
             Broadcast("CHAT\tConsole\t" + Clean(arg, 200));
         else if (cmd == "kick" && !arg.empty())
         {
-            const int id = std::atoi(arg.c_str());
+            // kick <player id | name> [reason]
             const auto sp = arg.find(' ');
+            const int id = PlayerId(arg.substr(0, sp));
             if (!FindPlayer(id))
                 Log("kick: no player " + arg.substr(0, sp));
             else
@@ -1337,7 +1389,8 @@ namespace
                                     ids += (ids.empty() ? "" : ",") + o->discordId;
                         }
                         Send(*c, "INFO\t" + std::to_string(JoinedCount()) + "\t" + std::to_string(g_cfg.maxPlayers) + "\t" + g_cfg.name + "\t" + g_cfg.mode +
-                                     "\t" + (g_cfg.password.empty() ? "open" : "password") + "\t" + ids);
+                                     "\t" + (g_cfg.password.empty() ? "open" : "password") + "\t" + ids + "\t" +
+                                     (g_cfg.description.empty() ? g_cfg.motd : g_cfg.description) + "\t" + g_cfg.country);
                     }
                     goto done;
                 }
