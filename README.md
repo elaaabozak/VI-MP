@@ -30,11 +30,13 @@ Multiplayer for [VI-AIO](https://github.com/elaaabozak/VI-AIO) (*in testing*). S
 
 ### How it works
 - **Identity**: Discord sign-in in VI-MP; each server asks Discord itself who is playing (no bot, no secret).
-- **Joining**: version check, server loading screen (picture, music, text, download progress), arrival point and character from `server.cfg`.
+- **Joining**: version and sync revision check, server loading screen (picture, music, text, download progress), arrival point and character from `server.cfg` (the player becomes that character too).
+- **Save**: VI-MP plays on its own generic save (shipped with the setup, recreated if deleted) and its own settings file; the story save is never read or written.
 - **Sync**: each game sends its player's state (position, heading, speed, vehicle, health); the server relays it (full rate within 400 m, reduced beyond); the other games draw a copy that follows it smoothly.
-- **Vehicles**: a player's vehicle is made in the other games, their copy at the wheel; left vehicles stay parked (`/clear` removes them around you).
+- **Vehicles** (testing): a player's vehicle is made once in the other games and found there, their copy at the wheel; passengers are seated in the vehicle they ride in; left vehicles stay parked (`/clear` removes them around you).
 - **Fights**: a hit on a copy goes to the server (`HIT`), which hands it to that player's game (`HURT`): their own game decides; deaths and respawns are seen by everyone.
-- **World rules**: `ambient_peds` (passers-by, traffic) and `story` (missions, police) off by default, so everyone sees the same world; no money in multiplayer.
+- **World rules**: `ambient_peds` (passers-by, traffic) and `story` (missions, police) off by default: the game's own population, parked cars included, is removed around players so everyone sees the same world; map icons hidden (experimental); no money in multiplayer.
+- **Connection lost**: a box with a 15 s countdown; the game goes on if the server comes back, else closes.
 - **Safety**: servers never send native code; mods (`.asi`, `.dll`) are solo only.
 
 ### Run a server
@@ -44,7 +46,7 @@ Unzip the dedicated server, run `Start Server.bat`, edit `server.cfg` (made at t
 The client and the plugin are built by the VI-AIO repository, which includes this one as `vi-mp/`. The server alone: Visual Studio 2022, then `cmake -S . -B build` and `cmake --build build --config Release`.
 
 ### Next
-Shared NPCs spawned by the server, vehicle damage and passengers, weapon sync, admin menu drawn in the game, global chat.
+Shared NPCs spawned by the server, vehicle damage, weapon sync, admin menu drawn in the game (submenus: vehicles, teleport, bans), global chat.
 
 ## Français
 
@@ -59,11 +61,13 @@ Shared NPCs spawned by the server, vehicle damage and passengers, weapon sync, a
 
 ### Fonctionnement
 - **Identité** : connexion Discord dans VI-MP ; chaque serveur demande lui-même à Discord qui joue (pas de bot, pas de secret).
-- **Rejoindre** : vérification de version, écran de chargement du serveur (image, musique, texte, progression), point d'arrivée et personnage depuis `server.cfg`.
+- **Rejoindre** : vérification de la version et de la révision de synchro, écran de chargement du serveur (image, musique, texte, progression), point d'arrivée et personnage depuis `server.cfg` (le joueur devient aussi ce personnage).
+- **Sauvegarde** : VI-MP joue sur sa propre sauvegarde générique (fournie par le setup, recréée si elle est supprimée) et son propre fichier de réglages ; la sauvegarde de l'histoire n'est jamais lue ni écrite.
 - **Synchro** : chaque jeu envoie l'état de son joueur (position, direction, vitesse, véhicule, santé) ; le serveur le relaie (pleine vitesse à moins de 400 m, réduite au-delà) ; les autres jeux affichent une copie qui le suit en douceur.
-- **Véhicules** : le véhicule d'un joueur est créé dans les autres jeux, sa copie au volant ; les véhicules laissés restent garés (`/clear` les enlève autour de vous).
+- **Véhicules** (en test) : le véhicule d'un joueur est créé une fois dans les autres jeux et retrouvé, sa copie au volant ; les passagers sont assis dans le véhicule où ils montent ; les véhicules laissés restent garés (`/clear` les enlève autour de vous).
 - **Combats** : un tir sur une copie part au serveur (`HIT`), qui le transmet au jeu de ce joueur (`HURT`) : c'est son propre jeu qui décide ; morts et respawns sont vus par tous.
-- **Règles du monde** : `ambient_peds` (passants, trafic) et `story` (missions, police) coupés par défaut, pour que tout le monde voie le même monde ; pas d'argent en multijoueur.
+- **Règles du monde** : `ambient_peds` (passants, trafic) et `story` (missions, police) coupés par défaut : la population du jeu, voitures garées comprises, est supprimée autour des joueurs pour que tout le monde voie le même monde ; icônes de la carte masquées (expérimental) ; pas d'argent en multijoueur.
+- **Connexion perdue** : un message avec un compte à rebours de 15 s ; le jeu continue si le serveur revient, sinon il se ferme.
 - **Sécurité** : les serveurs n'envoient jamais de code natif ; les mods (`.asi`, `.dll`) sont réservés au solo.
 
 ### Lancer un serveur
@@ -73,7 +77,7 @@ Décompressez le serveur dédié, lancez `Start Server.bat`, modifiez `server.cf
 Le client et le plugin se compilent depuis le dépôt VI-AIO, qui inclut celui-ci dans `vi-mp/`. Le serveur seul : Visual Studio 2022, puis `cmake -S . -B build` et `cmake --build build --config Release`.
 
 ### À venir
-PNJ partagés créés par le serveur, dégâts des véhicules et passagers, synchro des armes, menu admin dessiné dans le jeu, chat global.
+PNJ partagés créés par le serveur, dégâts des véhicules, synchro des armes, menu admin dessiné dans le jeu (sous-menus : véhicules, téléportation, bans), chat global.
 
 ## Credits / Crédits
 ScriptHookVI (nanoeray, MIT), Lua 5.4 (MIT); native ids from ScriptHookVI, [VINet](https://github.com/Kassiter/VINet) and [VISE](https://github.com/letilav0/VISE) (MIT).
