@@ -31,6 +31,7 @@
 #include <cwctype>
 #include <deque>
 #include <map>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -999,6 +1000,40 @@ namespace
         "random_event*", "randomevent*", "re_*", "blip_controller*", "ambient_blips*", "map_blips*", "launcher_*",
     };
 
+    // A script's name from GET_NAME_OF_SCRIPT_WITH_THIS_ID: a text pointer in GTA V, maybe a name hash in
+    // this title (the first try read one as a pointer and stopped the plugin). Read under a guard: a
+    // readable printable text is the name, anything else is shown as its hash ("0x33CD097C").
+    bool ReadScriptName(UINT64 value, char* out, size_t size)
+    {
+        // Checked first without touching it (a fault, even caught, shows as an error in the debug log):
+        // a hash is no address; an address must be committed, readable memory.
+        if (value < 0x100000000ull)
+            return false;
+        MEMORY_BASIC_INFORMATION mi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(value), &mi, sizeof(mi)) || mi.State != MEM_COMMIT ||
+            (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
+            !(mi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+            return false;
+        __try
+        {
+            const char* p = reinterpret_cast<const char*>(value);
+            size_t i = 0;
+            for (; i + 1 < size && p[i]; ++i)
+            {
+                const unsigned char ch = static_cast<unsigned char>(p[i]);
+                if (ch < 32 || ch > 126)
+                    return false;
+                out[i] = p[i];
+            }
+            out[i] = 0;
+            return i > 0;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
     bool NameMatches(const std::string& name, const std::string& pattern)
     {
         if (!pattern.empty() && pattern.back() == '*')
@@ -1051,10 +1086,15 @@ namespace
             const int id = invoke<int>(N(THREAD_ITERATOR_NEXT));
             if (!id)
                 break;
-            const char* raw = invoke<const char*>(N(NAME_OF_SCRIPT), id);
-            if (!raw || id == self)
+            if (id == self)
                 continue;
-            std::string name(raw);
+            const UINT64 value = invoke<UINT64>(N(NAME_OF_SCRIPT), id);
+            char text[96] = {};
+            if (!value)
+                continue;
+            if (!ReadScriptName(value, text, sizeof(text)))
+                sprintf_s(text, "0x%08X", static_cast<UINT32>(value));
+            std::string name(text);
             for (char& ch : name)
                 ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
             if (!listed)

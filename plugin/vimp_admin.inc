@@ -114,7 +114,10 @@ namespace admin
     }
 
     // --- The menu window ---------------------------------------------------------------------
-    constexpr int kW = 560, kH = 640;
+    // Two small panels: F1 the players (choose, teleport, vehicle), F2 the command console. One at a time.
+    constexpr int kW = 360, kH = 300;            // F1
+    constexpr int kConsoleW = 500, kConsoleH = 230;   // F2
+    SIZE PanelSize(bool console) { return console ? SIZE{ kConsoleW, kConsoleH } : SIZE{ kW, kH }; }
 
     void Paint(HWND hwnd)
     {
@@ -129,72 +132,81 @@ namespace admin
         FillRect(mem, &c, bg);
         DeleteObject(bg);
         HBRUSH accent = CreateSolidBrush(RGB(233, 30, 140));
-        RECT bar{ 0, 0, c.right, 4 };
+        RECT bar{ 0, 0, c.right, 3 };
         FillRect(mem, &bar, accent);
         SetBkMode(mem, TRANSPARENT);
-        HFONT title = CreateFontW(-30, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
-        HFONT normal = CreateFontW(-17, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        HFONT small = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        HFONT title = CreateFontW(-22, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+        HFONT normal = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        HFONT small = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
         HGDIOBJ oldFont = SelectObject(mem, title);
         std::lock_guard<std::mutex> l(g_lock);
         SetTextColor(mem, RGB(255, 255, 255));
-        RECT t{ 20, 14, c.right - 20, 50 };
-        DrawTextW(mem, g_role == 2 ? L"VI-MP  ADMIN" : g_role == 1 ? L"VI-MP  MODERATOR" : L"VI-MP", -1, &t, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        RECT t{ 14, 8, c.right - 14, 34 };
+        const wchar_t* name = g_console ? L"CONSOLE" : g_role == 2 ? L"ADMIN" : g_role == 1 ? L"MODERATOR" : L"PLAYERS";
+        DrawTextW(mem, name, -1, &t, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         SelectObject(mem, small);
         SetTextColor(mem, RGB(255, 170, 215));
-        RECT hint{ 20, 50, c.right - 20, 72 };
-        DrawTextW(mem, g_role ? (g_role == 2 ? L"\x2191\x2193 choose  \x2022  Enter teleport  \x2022  V vehicle  \x2022  F2 commands  \x2022  Esc close"
-                                              : L"\x2191\x2193 choose  \x2022  Enter teleport  \x2022  F2 commands  \x2022  Esc close")
-                              : L"You are not staff on this server.",
-                  -1, &hint, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        // The players.
-        SelectObject(mem, normal);
-        int y = 86;
-        if (g_rows.empty())
+        RECT hint{ 14, 34, c.right - 14, 50 };
+        const wchar_t* keys = g_console ? L"Enter send  \x2022  /help  \x2022  F1 players  \x2022  Esc close"
+                            : g_role == 2 ? L"\x2191\x2193 choose  \x2022  Enter go to  \x2022  V vehicle  \x2022  F2 console  \x2022  Esc"
+                            : g_role ? L"\x2191\x2193 choose  \x2022  Enter go to  \x2022  F2 console  \x2022  Esc"
+                                     : L"F2 console  \x2022  Esc close";
+        DrawTextW(mem, keys, -1, &hint, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        if (!g_console)
         {
-            SetTextColor(mem, RGB(200, 180, 215));
-            RECT r{ 20, y, c.right - 20, y + 30 };
-            DrawTextW(mem, L"No other player in the game.", -1, &r, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        }
-        for (size_t i = 0; i < g_rows.size() && y < kH - 250; ++i, y += 34)
-        {
-            RECT r{ 14, y, c.right - 14, y + 32 };
-            const bool chosen = static_cast<int>(i) == g_choice;
-            if (chosen)
+            // F1: the players, closest first.
+            SelectObject(mem, normal);
+            int y = 58;
+            if (g_rows.empty())
             {
-                HBRUSH white = CreateSolidBrush(RGB(250, 245, 252));
-                FillRect(mem, &r, white);
-                DeleteObject(white);
+                SetTextColor(mem, RGB(200, 180, 215));
+                RECT r{ 14, y, c.right - 14, y + 26 };
+                DrawTextW(mem, L"No other player in the game.", -1, &r, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
             }
-            SetTextColor(mem, chosen ? RGB(60, 20, 70) : RGB(255, 255, 255));
-            wchar_t line[200];
-            swprintf_s(line, L"%d   %s", g_rows[i].id, W(g_rows[i].name).c_str());
-            RECT tr{ r.left + 12, r.top, r.right - 110, r.bottom };
-            DrawTextW(mem, line, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            swprintf_s(line, L"%.0f m", g_rows[i].distance);
-            RECT dr{ r.right - 110, r.top, r.right - 12, r.bottom };
-            DrawTextW(mem, line, -1, &dr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            for (size_t i = 0; i < g_rows.size() && y + 26 <= c.bottom - 8; ++i, y += 28)
+            {
+                RECT r{ 8, y, c.right - 8, y + 26 };
+                const bool chosen = static_cast<int>(i) == g_choice;
+                if (chosen)
+                {
+                    HBRUSH white = CreateSolidBrush(RGB(250, 245, 252));
+                    FillRect(mem, &r, white);
+                    DeleteObject(white);
+                }
+                SetTextColor(mem, chosen ? RGB(60, 20, 70) : RGB(255, 255, 255));
+                wchar_t line[200];
+                swprintf_s(line, L"%d   %s", g_rows[i].id, W(g_rows[i].name).c_str());
+                RECT tr{ r.left + 8, r.top, r.right - 80, r.bottom };
+                DrawTextW(mem, line, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                swprintf_s(line, L"%.0f m", g_rows[i].distance);
+                RECT dr{ r.right - 80, r.top, r.right - 8, r.bottom };
+                DrawTextW(mem, line, -1, &dr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            }
         }
-        // The console.
-        RECT box{ 14, kH - 236, c.right - 14, kH - 14 };
-        HBRUSH dark = CreateSolidBrush(RGB(30, 12, 40));
-        FillRect(mem, &box, dark);
-        DeleteObject(dark);
-        SelectObject(mem, small);
-        SetTextColor(mem, RGB(220, 205, 235));
-        int ly = box.top + 8;
-        for (const std::wstring& line : g_lines)
+        else
         {
-            RECT lr{ box.left + 10, ly, box.right - 10, ly + 18 };
-            DrawTextW(mem, line.c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            ly += 18;
+            // F2: the console, its answers and the line typed.
+            RECT box{ 8, 56, c.right - 8, c.bottom - 8 };
+            HBRUSH dark = CreateSolidBrush(RGB(30, 12, 40));
+            FillRect(mem, &box, dark);
+            DeleteObject(dark);
+            SelectObject(mem, small);
+            SetTextColor(mem, RGB(220, 205, 235));
+            const int rows = (box.bottom - box.top - 34) / 16;
+            size_t first = g_lines.size() > static_cast<size_t>(rows) ? g_lines.size() - rows : 0;
+            int ly = box.top + 6;
+            for (size_t i = first; i < g_lines.size(); ++i, ly += 16)
+            {
+                RECT lr{ box.left + 8, ly, box.right - 8, ly + 16 };
+                DrawTextW(mem, g_lines[i].c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+            RECT in{ box.left, box.bottom - 26, box.right, box.bottom };
+            FillRect(mem, &in, accent);
+            SetTextColor(mem, RGB(255, 255, 255));
+            RECT ir{ in.left + 8, in.top, in.right - 8, in.bottom };
+            const std::wstring prompt = L"> " + g_input + ((GetTickCount64() / 500) % 2 ? L"_" : L"");
+            DrawTextW(mem, prompt.c_str(), -1, &ir, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         }
-        RECT in{ box.left, box.bottom - 30, box.right, box.bottom };
-        FillRect(mem, &in, g_console ? accent : bg);
-        SetTextColor(mem, RGB(255, 255, 255));
-        RECT ir{ in.left + 10, in.top, in.right - 10, in.bottom };
-        const std::wstring prompt = g_console ? L"> " + g_input + ((GetTickCount64() / 500) % 2 ? L"_" : L"") : L"F2: type a command (/help)";
-        DrawTextW(mem, prompt.c_str(), -1, &ir, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         DeleteObject(accent);
         BitBlt(dc, 0, 0, c.right, c.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, oldFont);
@@ -208,6 +220,7 @@ namespace admin
     }
 
     void Close();
+    void Press(DWORD key);
     void Command(const std::wstring& text);
 
     void Teleport(int index)
@@ -267,13 +280,10 @@ namespace admin
                 std::lock_guard<std::mutex> l(g_lock);
                 console = g_console;
             }
-            if (wp == VK_ESCAPE || wp == VK_F1)
+            if (wp == VK_ESCAPE)
                 Close();
-            else if (wp == VK_F2)
-            {
-                std::lock_guard<std::mutex> l(g_lock);
-                g_console = !g_console;
-            }
+            else if (wp == VK_F1 || wp == VK_F2 || wp == VK_F9)
+                Press(static_cast<DWORD>(wp));   // the same as in the game: open, switch or close
             else if (console)
             {
                 if (wp == VK_RETURN)
@@ -369,12 +379,18 @@ namespace admin
     }
 
     // F1 / F2 in the game (ScriptHookVI's keyboard handler, the game's thread).
-    void OnKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDownBefore, BOOL isUpNow)
+    // F1 / F2 / F9, from the game or from the menu itself (a press can come from both: one counts).
+    // F1 players, F2 console: closed -> opened at the game's top left; open on the same -> closed;
+    // open on the other -> switched in place. F9 (the performance panel) closes the menu.
+    void Press(DWORD key)
     {
-        if (isUpNow || wasDownBefore || (key != VK_F1 && key != VK_F2))
+        static std::atomic<ULONGLONG> last{ 0 };
+        const ULONGLONG now = GetTickCount64();
+        if (now - last.load() < 300)
             return;
+        last = now;
         static bool started = false;
-        if (!started)
+        if (!started && key != VK_F9)
         {
             started = true;
             if (HANDLE t = CreateThread(nullptr, 0, WindowThread, nullptr, 0, nullptr))
@@ -382,25 +398,57 @@ namespace admin
             for (int i = 0; i < 50 && !g_window; ++i)
                 Sleep(10);
         }
+        bool open, console;
         HWND window;
         {
             std::lock_guard<std::mutex> l(g_lock);
-            g_game = GetForegroundWindow();
-            g_open = true;
-            g_console = key == VK_F2;
+            open = g_open;
+            console = g_console;
             window = g_window;
         }
         if (!window)
             return;
+        const bool want = key == VK_F2;
+        if (key == VK_F9 || (open && console == want))
+        {
+            if (open)
+                Close();
+            return;
+        }
+        if (open)
+        {
+            {
+                std::lock_guard<std::mutex> l(g_lock);
+                g_console = want;
+            }
+            const SIZE sz = PanelSize(want);
+            SetWindowPos(window, HWND_TOPMOST, 0, 0, sz.cx, sz.cy, SWP_NOMOVE | SWP_NOACTIVATE);
+            InvalidateRect(window, nullptr, FALSE);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            g_game = GetForegroundWindow();
+            g_open = true;
+            g_console = want;
+        }
         RECT gr{};
+        const SIZE sz = PanelSize(want);
         if (g_game && GetWindowRect(g_game, &gr))
-            SetWindowPos(window, HWND_TOPMOST, gr.left + 40, gr.top + 60, kW, kH, SWP_SHOWWINDOW);
+            SetWindowPos(window, HWND_TOPMOST, gr.left + 30, gr.top + 50, sz.cx, sz.cy, SWP_SHOWWINDOW);
         else
             ShowWindow(window, SW_SHOW);
-        // The menu takes the keyboard while open (the game gets it back on Esc / F1).
+        // The menu takes the keyboard while open (the game gets it back on Esc, or the same key again).
         AllowSetForegroundWindow(GetCurrentProcessId());
         SetForegroundWindow(window);
         InvalidateRect(window, nullptr, FALSE);
+    }
+
+    void OnKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDownBefore, BOOL isUpNow)
+    {
+        if (isUpNow || wasDownBefore || (key != VK_F1 && key != VK_F2 && key != VK_F9))
+            return;
+        Press(key);
     }
 
     void Command(const std::wstring& text)
