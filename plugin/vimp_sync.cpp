@@ -93,6 +93,18 @@ namespace
         { "IS_ENTITY_DEAD",                       0x18AFB44582A4E077ull, 0 },   // (Entity) -> bool
         { "RESURRECT_PED",                        0x74639FCA8E43717Cull, 0 },   // (Entity)
         { "SET_PED_MONEY",                        0x797B3E4A563769F1ull, 0 },   // (Entity, int)
+        { "HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY",    0xEEBC537984918413ull, 0 },   // (Entity, Entity, bool) -> bool
+        { "CLEAR_ENTITY_LAST_DAMAGE_ENTITY",      0xB23102F044E65382ull, 0 },   // (Entity)
+        // Finding a vehicle just made (VISE's cookbook, MIT: the entities near a point into an item set).
+        { "CREATE_ITEMSET",                       0xCCDFF9A55E50E9F7ull, 0 },   // (bool) -> itemset
+        { "DESTROY_ITEMSET",                      0xEFAB646D8ED43960ull, 0 },   // (itemset)
+        { "GET_ITEMSET_SIZE",                     0x539FE756AA0D1C8Aull, 0 },   // (itemset) -> int
+        { "GET_INDEXED_ITEM_IN_ITEMSET",          0xF05489EDD8A5D1D3ull, 0 },   // (int index, itemset) -> item
+        { "_GET_ENTITIES_NEAR_POINT",             0xF9ACE1E1A64A83B4ull, 0 },   // (Vector3, float radius, itemset, int type: 2 vehicles) -> int
+        { "_GET_VEHICLE_FROM_INDEXED_ITEM",       0xE8C8E64C1A873751ull, 0 },   // (item) -> Entity
+        // The player handed to another ped (the game's switch between its playable characters; nanoeray's
+        // trainer, MIT): (player index, ped, 0, 1, 1).
+        { "_CHANGE_PLAYER_TO_PED",                0x0AB768C90340657Cull, 0 },
     };
     enum NativeId { PLAYER_PED_ID, GET_ENTITY_COORDS, GET_ENTITY_HEADING, GET_ENTITY_HEALTH, GET_ENTITY_MODEL, REQUEST_MODEL,
                     HAS_MODEL_LOADED, VI_CREATE_PED_ASYNC, DOES_ENTITY_EXIST, DELETE_ENTITY, SET_ENTITY_COORDS_NO_OFFSET,
@@ -101,7 +113,9 @@ namespace
                     GET_VEHICLE_PED_IS_IN, SET_PED_INTO_VEHICLE, SET_ENTITY_VELOCITY, GET_CLOSEST_VEHICLE,
                     SET_PED_DENSITY, SET_SCENARIO_PED_DENSITY, SET_VEHICLE_DENSITY, SET_RANDOM_VEHICLE_DENSITY, SET_PARKED_VEHICLE_DENSITY,
                     SET_MISSION_FLAG, SET_MAX_WANTED_LEVEL, THREAD_ITERATOR_RESET, THREAD_ITERATOR_NEXT, NAME_OF_SCRIPT, ID_OF_THIS_THREAD,
-                    TERMINATE_THREAD, SET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH, IS_ENTITY_DEAD, RESURRECT_PED, SET_PED_MONEY, kNatives };
+                    TERMINATE_THREAD, SET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH, IS_ENTITY_DEAD, RESURRECT_PED, SET_PED_MONEY, HAS_DAMAGED_BY, CLEAR_LAST_DAMAGE,
+                    CREATE_ITEMSET, DESTROY_ITEMSET, GET_ITEMSET_SIZE, GET_INDEXED_ITEM_IN_ITEMSET, GET_ENTITIES_NEAR_POINT,
+                    GET_VEHICLE_FROM_INDEXED_ITEM, CHANGE_PLAYER_TO_PED, kNatives };
     static_assert(sizeof(g_nat) / sizeof(g_nat[0]) == kNatives, "one hash per NativeId");
 
     UINT64 N(NativeId id) { return g_nat[id].hash; }
@@ -132,7 +146,7 @@ namespace
     {
         bool drawPeds = true;             // draw_peds=0: only log the others (no ped made in the game)
         UINT64 pedModel = 0;              // ped_model= (hex): the others' model; 0 = the same model as your character
-        int delayMs = 100;                // interp_delay_ms=: how far in the past the others are shown
+        int delayMs = 200;                // interp_delay_ms=: how far in the past the others are shown
         bool walk = true;                 // motion=glide: placed every frame instead of walking
     } g_set;
 
@@ -151,16 +165,21 @@ namespace
         {
             WritePrivateProfileStringW(L"VI-MP", L"draw_peds", L"1", ini.c_str());
             WritePrivateProfileStringW(L"VI-MP", L"ped_model", L"0", ini.c_str());
-            WritePrivateProfileStringW(L"VI-MP", L"interp_delay_ms", L"100", ini.c_str());
+            WritePrivateProfileStringW(L"VI-MP", L"interp_delay_ms", L"200", ini.c_str());
             WritePrivateProfileStringW(L"VI-MP", L"motion", L"walk", ini.c_str());
         }
         wchar_t motion[16] = {};
         GetPrivateProfileStringW(L"VI-MP", L"motion", L"walk", motion, 16, ini.c_str());
         g_set.walk = _wcsicmp(motion, L"glide") != 0;
         g_set.drawPeds = GetPrivateProfileIntW(L"VI-MP", L"draw_peds", 1, ini.c_str()) != 0;
-        g_set.delayMs = static_cast<int>(GetPrivateProfileIntW(L"VI-MP", L"interp_delay_ms", 100, ini.c_str()));
+        g_set.delayMs = static_cast<int>(GetPrivateProfileIntW(L"VI-MP", L"interp_delay_ms", 200, ini.c_str()));
         if (g_set.delayMs < 0 || g_set.delayMs > 1000)
-            g_set.delayMs = 100;
+            g_set.delayMs = 200;
+        if (g_set.delayMs == 100)   // the old default, too short online (jerky): the new one, kept in the file
+        {
+            g_set.delayMs = 200;
+            WritePrivateProfileStringW(L"VI-MP", L"interp_delay_ms", L"200", ini.c_str());
+        }
         wchar_t model[32] = {};
         GetPrivateProfileStringW(L"VI-MP", L"ped_model", L"0", model, 32, ini.c_str());
         g_set.pedModel = _wcstoui64(model, nullptr, 16);
@@ -198,6 +217,9 @@ namespace
         UINT64 carModel = 0;
         ULONGLONG carAskedAt = 0;
         bool carSubmitted = false;
+        bool carLost = false;   // asked once and not found: not asked again until they change vehicle
+        Entity carBefore[16]{};  // the vehicles of that model already there when it was asked (not it)
+        int carBeforeCount = 0;
         float carX = 0, carY = 0, carZ = 0;
         int copyHealth = 0;   // the copy's health as made: anything less was done here (a hit to send)
         bool dead = false;    // shown dead (the player's health at 0), until they are back
@@ -838,7 +860,7 @@ namespace
     // its player (TASK_GO_STRAIGHT_TO_COORD, asked again every 150 ms or when the gait changes); one gait
     // faster when more than 1 m behind, slower when ahead; teleported only when it is too far off
     // (3 m, plus some slack for runners) or stuck off the spot of a standing player for 2 s.
-    constexpr float kStop = 0.4f, kWalkMax = 2.5f, kRunMax = 6.0f, kLookAhead = 0.6f, kSnap = 3.0f;
+    constexpr float kStop = 0.4f, kWalkMax = 2.5f, kRunMax = 6.0f, kLookAhead = 0.6f, kSnap = 6.0f;   // kSnap was 3 m: a copy 1-3 m behind (normal online) was put back every few steps (seen as teleports)
     constexpr float kFast = 8.5f;   // m/s: faster than any run (in a vehicle): placed every frame, not walked
 
     void GoTo(const Entity& ped, float x, float y, float z, float blend)
@@ -889,7 +911,7 @@ namespace
         }
         else
             r.offSince = 0;
-        if (side > kSnap || err > kSnap + slack || fabsf(dz) > kSnap || (r.offSince && now - r.offSince > 2000))
+        if (side > kSnap || err > kSnap + slack || fabsf(dz) > kSnap || (r.offSince && now - r.offSince > 4000))
         {
             Place(r.ped, t);
             r.blend = 0;
@@ -910,6 +932,54 @@ namespace
     }
 
     bool CarStep(int id, Remote& r, const Snapshot& s, const Snapshot& before, ULONGLONG now);
+
+    // The server's character for this player too (not Lucia or Jason): a ped of that model is made where
+    // the player stands (as the others' copies are), the player is handed to it and the story character's
+    // ped hidden. Again if the game gives the story character back (a respawn); five tries at most.
+    void OwnModel(const Entity& ped, const Vector3& p, float heading, ULONGLONG now)
+    {
+        static Remote self;
+        static int tries = 0;
+        static ULONGLONG nextCheck = 0;
+        UINT64 want;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            want = g_world.model;
+        }
+        if (!want || !N(CHANGE_PLAYER_TO_PED) || !N(GET_ENTITY_MODEL) || tries >= 5)
+            return;
+        if (!self.ped.valid() && !self.strong)
+        {
+            if (now < nextCheck)
+                return;
+            nextCheck = now + 2000;
+            if (invoke<UINT64>(N(GET_ENTITY_MODEL), ped) == want)
+                return;
+        }
+        self.name = "this player";
+        self.model = want;
+        if (!self.ped.valid())
+        {
+            Spawn(0, self, Snapshot{ now, p.x, p.y, p.z, heading, 0 }, now);
+            return;
+        }
+        ++tries;
+        Entity made = self.ped;
+        self.ped = Entity{};
+        const bool ok = (invoke<int>(N(CHANGE_PLAYER_TO_PED), 0, made, 0, 1, 1) & 0xFF) != 0;
+        Log("VI-MP: this player is now model %016llX (%s, try %d)", want, ok ? "switched" : "the game refused", tries);
+        if (ok)
+        {
+            // The story character's ped stays (deleting the game's own character can break its scripts),
+            // hidden where it stood.
+            if (N(SET_ENTITY_VISIBLE))
+                invokeVoid(N(SET_ENTITY_VISIBLE), ped, false);
+            if (N(SET_ENTITY_INVINCIBLE))
+                invokeVoid(N(SET_ENTITY_INVINCIBLE), made, false);
+        }
+        else
+            DeletePed(made);
+    }
 
     // Fights (under g_lock): the copy shows the player's death (health 0: it falls and stays) and comes
     // back with them. A drop of the copy's health was done in this game: sent to the player (HIT), and
@@ -938,14 +1008,27 @@ namespace
         const int hp = invoke<int>(N(GET_ENTITY_HEALTH), r.ped);
         if (r.copyHealth > 0 && hp < r.copyHealth)
         {
-            g_hits.push_back("HIT\t" + std::to_string(id) + "\t" + std::to_string(r.copyHealth - hp));
+            // Only what this player did (the copy also loses health on its own: falls, being placed);
+            // without the check, a hit of 1 now and then killed the other player in the end.
+            Entity me{};
+            if (N(PLAYER_PED_ID))
+                me = invoke<Entity>(N(PLAYER_PED_ID));
+            const bool byMe = N(HAS_DAMAGED_BY) && me.valid() && invoke<bool>(N(HAS_DAMAGED_BY), r.ped, me, true);
+            if (N(CLEAR_LAST_DAMAGE))
+                invokeVoid(N(CLEAR_LAST_DAMAGE), r.ped);
+            const int damage = r.copyHealth - hp;
+            if (byMe && damage >= 2)
+                g_hits.push_back("HIT\t" + std::to_string(id) + "\t" + std::to_string(damage));
             if (hp <= 0 || (N(IS_ENTITY_DEAD) && invoke<bool>(N(IS_ENTITY_DEAD), r.ped)))
             {
-                DeletePed(r.ped);   // killed here: made again, the player's game says if they died
+                DeletePed(r.ped);   // dead here: made again, the player's game says if they died
                 r.car = Entity{};
                 return true;
             }
             invokeVoid(N(SET_ENTITY_HEALTH), r.ped, r.copyHealth, 0);
+            const int back = invoke<int>(N(GET_ENTITY_HEALTH), r.ped);
+            if (back < r.copyHealth && back > 0)
+                r.copyHealth = back;   // the health could not be put back: the same loss not counted again
         }
         return false;
     }
@@ -973,22 +1056,33 @@ namespace
                 Log("VI-MP: hit by player %d (%d), health %d", attacker, damage, hp);
             }
         const bool dead = hp <= 0 || (N(IS_ENTITY_DEAD) && invoke<bool>(N(IS_ENTITY_DEAD), ped));
+        // Death: the game's own respawn is let happen (it moves the player, often far away); once alive
+        // again, the player is put at the server's arrival point (in the tests the game put them elsewhere
+        // while the others saw them at the arrival point). The game not respawning within 15 s: brought
+        // back here.
+        static bool wasDead = false;
         if (!dead)
         {
             deadSince = 0;
+            if (wasDead)
+            {
+                wasDead = false;
+                if (w.spawn)
+                    invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), ped, Vector3{ w.x, w.y, w.z, 0 }, false, false, 0, -1.0f);
+                Log("VI-MP: alive again, put at the server's arrival point");
+            }
             return hp > 0 ? hp : 1;
         }
+        wasDead = true;
         if (!deadSince)
             deadSince = now;
-        else if (now - deadSince > 8000 && N(RESURRECT_PED))
+        else if (now - deadSince > 15000 && N(RESURRECT_PED))
         {
             deadSince = 0;
             invokeVoid(N(RESURRECT_PED), ped);
             const int full = N(GET_ENTITY_MAX_HEALTH) ? invoke<int>(N(GET_ENTITY_MAX_HEALTH), ped) : 200;
             invokeVoid(N(SET_ENTITY_HEALTH), ped, full > 0 ? full : 200, 0);
-            if (w.spawn)
-                invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), ped, Vector3{ w.x, w.y, w.z, 0 }, false, false, 0, -1.0f);
-            Log("VI-MP: respawned");
+            Log("VI-MP: no respawn from the game after 15 s: brought back");
         }
         return 0;
     }
@@ -1226,9 +1320,58 @@ namespace
         return Entity{};
     }
 
+    // The vehicles of a model within the radius (the item set the game fills), at most max. -1 when
+    // the game's code faulted (the search is then not used again).
+    int VehiclesNearGuarded(float x, float y, float z, float radius, UINT64 model, Entity* out, int max)
+    {
+        __try
+        {
+            const UINT64 set = invoke<UINT64>(N(CREATE_ITEMSET), true);
+            if (!set)
+                return -1;
+            invoke<int>(N(GET_ENTITIES_NEAR_POINT), Vector3{ x, y, z, 0 }, radius, set, 2);
+            const int size = invoke<int>(N(GET_ITEMSET_SIZE), set);
+            int n = 0;
+            for (int i = 0; i < size && i < 256 && n < max; ++i)
+            {
+                const UINT64 item = invoke<UINT64>(N(GET_INDEXED_ITEM_IN_ITEMSET), i, set);
+                const Entity v = invoke<Entity>(N(GET_VEHICLE_FROM_INDEXED_ITEM), item);
+                if (v.valid() && invoke<UINT64>(N(GET_ENTITY_MODEL), v) == model)
+                    out[n++] = v;
+            }
+            if (N(DESTROY_ITEMSET))
+                invokeVoid(N(DESTROY_ITEMSET), set);
+            return n;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return -1;
+        }
+    }
+
+    int VehiclesNear(float x, float y, float z, float radius, UINT64 model, Entity* out, int max)
+    {
+        static bool broken = false;
+        if (broken)
+            return -1;
+        const int n = VehiclesNearGuarded(x, y, z, radius, model, out, max);
+        if (n < 0)
+        {
+            broken = true;
+            Log("VI-MP: vehicles: the search near a point faulted in the game, vehicle sync off until restart");
+        }
+        return n;
+    }
+
     bool CarStep(int id, Remote& r, const Snapshot& s, const Snapshot& before, ULONGLONG now)
     {
-        const bool canCars = N(SET_PED_INTO_VEHICLE) && N(GET_CLOSEST_VEHICLE) && N(REQUEST_MODEL) && N(HAS_MODEL_LOADED);
+        // Off until a working way to find the made vehicle is known: in the tests the vehicle was made but
+        // never found, and was asked again and again (the street filled, explosions at the arrival point).
+        // The driver is shown at their place meanwhile (gliding when fast).
+        // Found now through the entities near the place (item set), not GET_CLOSEST_VEHICLE (never found
+        // it). One ask per vehicle in any case.
+        const bool canCars = N(SET_PED_INTO_VEHICLE) && N(CREATE_ITEMSET) && N(GET_ENTITIES_NEAR_POINT) && N(GET_ITEMSET_SIZE) &&
+                             N(GET_INDEXED_ITEM_IN_ITEMSET) && N(GET_VEHICLE_FROM_INDEXED_ITEM) && N(REQUEST_MODEL) && N(HAS_MODEL_LOADED);
         if (!s.vehicle || !canCars)
         {
             if (r.car.valid() || r.carModel)
@@ -1244,6 +1387,7 @@ namespace
         if (r.carModel != s.vehicle)
         {
             Park(r);
+            r.carLost = false;
             r.carModel = s.vehicle;
             r.carSubmitted = false;
             r.carAskedAt = now;
@@ -1265,6 +1409,15 @@ namespace
                         r.carAskedAt = now, invokeVoid(N(REQUEST_MODEL), s.vehicle, false);
                     return false;   // walks along meanwhile
                 }
+                // What is there before: the one made is the new one.
+                r.carBeforeCount = VehiclesNear(s.x, s.y, s.z, 10.0f, s.vehicle, r.carBefore, 16);
+                if (r.carBeforeCount < 0)
+                {
+                    r.carLost = true;   // the search does not work here: not asked (nothing could find it)
+                    r.carSubmitted = true;
+                    Log("VI-MP: vehicles: the search near a point failed, %s's vehicle is not drawn", r.name.c_str());
+                    return false;
+                }
                 r.carSubmitted = admin::SubmitVehicleAt(s.vehicle, s.x, s.y, s.z, s.heading);
                 r.carAskedAt = now;
                 r.carX = s.x, r.carY = s.y, r.carZ = s.z;
@@ -1272,14 +1425,26 @@ namespace
                 return false;
             }
             // The game makes it in a few frames: the closest vehicle at that place that no one uses.
-            const Entity found = invoke<Entity>(N(GET_CLOSEST_VEHICLE), Vector3{ r.carX, r.carY, r.carZ, 0 }, 8.0f, static_cast<DWORD>(0), 0);
-            bool taken = found.valid() && found.type == g_myCar.type && found.id == g_myCar.id;
-            for (const auto& [oid, o] : g_remotes)
-                if (oid != id && o.car.valid() && o.car.type == found.type && o.car.id == found.id)
-                    taken = true;
-            for (const Parked& pk : g_parked)
-                if (pk.car.type == found.type && pk.car.id == found.id)
-                    taken = true;
+            Entity found{};
+            bool taken = true;
+            if (!r.carLost)
+            {
+                Entity near_[16]{};
+                const int n = VehiclesNear(r.carX, r.carY, r.carZ, 10.0f, r.carModel, near_, 16);
+                for (int i = 0; i < n && !found.valid(); ++i)
+                {
+                    const Entity& v = near_[i];
+                    bool old = v.type == g_myCar.type && v.id == g_myCar.id;
+                    for (int j = 0; j < r.carBeforeCount; ++j)
+                        old = old || (v.type == r.carBefore[j].type && v.id == r.carBefore[j].id);
+                    for (const auto& [oid, o] : g_remotes)
+                        old = old || (oid != id && o.car.valid() && o.car.type == v.type && o.car.id == v.id);
+                    for (const Parked& pk : g_parked)
+                        old = old || (pk.car.type == v.type && pk.car.id == v.id);
+                    if (!old)
+                        found = v, taken = false;
+                }
+            }
             if (found.valid() && !taken)
             {
                 r.car = found;
@@ -1289,8 +1454,13 @@ namespace
                     invokeVoid(N(SET_PED_INTO_VEHICLE), r.ped, r.car, -1);
                 Log("VI-MP: %s's vehicle is made, the copy drives it", r.name.c_str());
             }
-            else if (now - r.carAskedAt > 5000)
-                r.carSubmitted = false;   // asked again
+            else if (now - r.carAskedAt > 5000 && !r.carLost)
+            {
+                // Made but not found (or not made): never asked again for this model (each ask makes a
+                // real vehicle: asking again filled the street). The copy walks/glides meanwhile.
+                r.carLost = true;
+                Log("VI-MP: %s's vehicle was not found after it was asked: not drawn (model %016llX)", r.name.c_str(), s.vehicle);
+            }
             return r.car.valid();
         }
         // Placed where it is shown, its heading, and moving at the player's speed (smooth between frames).
@@ -1411,6 +1581,8 @@ int ClearParked(const Vector3& p, float radius);
                         Log("VI-MP: in the world (x %.1f y %.1f z %.1f), the loading screen goes", p.x, p.y, p.z);
                     }
                 }
+                if (online && worldSaid)
+                    OwnModel(ped, p, N(GET_ENTITY_HEADING) ? invoke<float>(N(GET_ENTITY_HEADING), ped) : 0.0f, now);
                 // In a vehicle: the vehicle's model, position and heading are what the others copy.
                 UINT64 carModel = 0;
                 Entity car{};
@@ -1420,7 +1592,8 @@ int ClearParked(const Vector3& p, float radius);
                     if (car.valid())
                     {
                         carModel = invoke<UINT64>(N(GET_ENTITY_MODEL), car);
-                        p = invoke<Vector3>(N(GET_ENTITY_COORDS), car, false);
+                        // The player's own position, not the vehicle's: the vehicle's stayed where it
+                        // was got into (tested), so the others saw a driver who did not move.
                     }
                 }
                 g_myCar = car;
