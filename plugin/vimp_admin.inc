@@ -270,6 +270,13 @@ namespace admin
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
+            // It follows the game's window (moved, resized), at the same place over it.
+            if (open && ours && IsWindowVisible(hwnd))
+            {
+                RECT gr{};
+                if (g_game && GetWindowRect(g_game, &gr))
+                    SetWindowPos(hwnd, nullptr, gr.left + 30, gr.top + 50, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -472,13 +479,30 @@ namespace admin
         }
         if (cmd == L"help")
         {
-            Say(L"/players   /clear   /tp <id or name>   /car [model]   /kick <id> [reason]   /ban <id> [reason]");
+            Say(L"/players  /clear  /tp <id|name>  /car [model]  /cars  /kick <id> [why]  /ban <id> [why]  /bans  /unban <id|IP>");
             return;
         }
         if (cmd == L"clear")
         {
             std::lock_guard<std::mutex> l(g_lock);
             g_orders.push_back({ 3, 0, 0 });
+            return;
+        }
+        if (cmd == L"cars")
+        {
+            // The vehicle list (for /car <number or model>).
+            std::wstring line;
+            for (std::size_t i = 0; i < sizeof(kCars) / sizeof(kCars[0]); ++i)
+            {
+                line += std::to_wstring(i + 1) + L" " + W(kCars[i].name) + L"   ";
+                if (line.size() > 70)
+                {
+                    Say(line);
+                    line.clear();
+                }
+            }
+            if (!line.empty())
+                Say(line);
             return;
         }
         if (cmd == L"players")
@@ -522,10 +546,12 @@ namespace admin
                 const Car& car = kCars[g_nextCar++ % (sizeof(kCars) / sizeof(kCars[0]))];
                 Vehicle(car.model, car.name);
             }
+            else if (const int k = _wtoi(arg.c_str()); k >= 1 && k <= static_cast<int>(sizeof(kCars) / sizeof(kCars[0])))
+                Vehicle(kCars[k - 1].model, kCars[k - 1].name);   // /car <number> from /cars
             else
                 Vehicle(ModelKey(U8(arg)), U8(arg).c_str());
         }
-        else if (cmd == L"kick" || cmd == L"ban")
+        else if (cmd == L"kick" || cmd == L"ban" || cmd == L"unban" || cmd == L"bans")
         {
             std::lock_guard<std::mutex> l(::g_lock);
             g_adminOut.push_back("ADMIN\t" + U8(cmd) + "\t" + U8(arg));   // sent by the network thread
@@ -595,7 +621,10 @@ namespace admin
         int status = -1;
         const UINT32 id = SubmitGuarded(&req, &status);
         if (status == 5 && id != 0xFFFFFFFF)
+        {
+            ::g_adminSpawns.push_back({ req.position[0], req.position[1], req.position[2], GetTickCount64() });   // kept by the clean-up
             Say(L"Vehicle on its way.");
+        }
         else
             Say(L"The game refused the vehicle (status " + std::to_wstring(status) + L").");
     }
