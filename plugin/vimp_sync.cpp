@@ -133,6 +133,10 @@ namespace
         { "DELETE_VEHICLE",                       0x73B58F071DF56F62ull, 0 },   // (pointer to the 16-byte handle)
         { "FREEZE_ENTITY_POSITION",               0x294E68AB82610485ull, 0 },   // (Entity, bool)
         { "SET_ENTITY_COLLISION",                 0xF6BAC47309907DF6ull, 0 },   // (Entity, bool, bool)
+        // Seating (VISE's index, MIT): the entry above is TASK_WARP_PED_INTO_VEHICLE (a task, which the
+        // copy's own walking task replaced: the driver was seen walking beside the car).
+        { "SET_PED_INTO_VEHICLE",                 0x61E3F9C208A4F29Dull, 0 },   // (Ped, Vehicle, int seat), -1 driver
+        { "IS_PED_IN_VEHICLE",                    0xD86446245C11B5F8ull, 0 },   // (Ped, Vehicle, bool) -> bool
     };
     enum NativeId { PLAYER_PED_ID, GET_ENTITY_COORDS, GET_ENTITY_HEADING, GET_ENTITY_HEALTH, GET_ENTITY_MODEL, REQUEST_MODEL,
                     HAS_MODEL_LOADED, VI_CREATE_PED_ASYNC, DOES_ENTITY_EXIST, DELETE_ENTITY, SET_ENTITY_COORDS_NO_OFFSET,
@@ -147,7 +151,7 @@ namespace
                     GET_ENTITY_POPULATION_TYPE, GET_RADAR_BLIPS, DOES_BLIP_EXIST, SET_BLIP_SCALE, IS_MISSION_ENTITY, RESET_CAM,
                     VEH_DENSITY_CAP, PARKED_DENSITY_CAP, VEH_DENSITY_ON_ROADS, VEH_POP_BUDGET, CLEAR_AMBIENT_VEHICLES,
                     WANDERING_PED_DENSITY, MAX_AMBIENT_PED_DENSITY, SET_CREATE_RANDOM_COPS, SET_RANDOM_TRAINS, SET_RANDOM_BOATS,
-                    DISABLE_DISTANT_LIGHTS, INSERT_POP_SPHERE, GENERATORS_IN_AREA, WANTED_SUPPRESSED, DELETE_VEHICLE, FREEZE_ENTITY, SET_ENTITY_COLLISION, kNatives };
+                    DISABLE_DISTANT_LIGHTS, INSERT_POP_SPHERE, GENERATORS_IN_AREA, WANTED_SUPPRESSED, DELETE_VEHICLE, FREEZE_ENTITY, SET_ENTITY_COLLISION, SEAT_PED, IS_PED_IN_VEHICLE, kNatives };
     static_assert(sizeof(g_nat) / sizeof(g_nat[0]) == kNatives, "one hash per NativeId");
 
     bool g_defaultOutfitRefused = false;   // the model's default outfit refused once: the random look
@@ -257,6 +261,9 @@ namespace
         int copyHealth = 0;   // the copy's health as made: anything less was done here (a hit to send)
         bool dead = false;    // shown dead (the player's health at 0), until they are back
         Entity seatedIn{};    // the vehicle the copy was seated in as a passenger
+        float seatDz = 0.6f;  // the driver above the vehicle's origin (measured once seated): the position
+                              // sent is the driver's, so the vehicle goes this much lower (it floated)
+        ULONGLONG seatTryAt = 0, notSeatedSince = 0;
     };
 
     std::mutex g_lock;
@@ -1330,8 +1337,6 @@ namespace
             const Vector3 c = invoke<Vector3>(N(GET_ENTITY_COORDS), e, false);
             invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), e, Vector3{ c.x, c.y, c.z - 500.0f, 0 }, false, false, 0, -1.0f);
         }
-        if (N(FREEZE_ENTITY))
-            invokeVoid(N(FREEZE_ENTITY), e, true);
     }
 
     // The hidden ones, every 2 s: gone ones dropped, the rest hidden again (and sunk again if back above).
@@ -1966,7 +1971,8 @@ namespace
                 if (N(SET_ENTITY_AS_MISSION_ENTITY))
                     invokeVoid(N(SET_ENTITY_AS_MISSION_ENTITY), r.car, true, true);
                 if (r.ped.valid())
-                    invokeVoid(N(SET_PED_INTO_VEHICLE), r.ped, r.car, -1);
+                    invokeVoid(N(SEAT_PED) ? N(SEAT_PED) : N(SET_PED_INTO_VEHICLE), r.ped, r.car, -1);
+                r.seatTryAt = now + 1000;
                 Log("VI-MP: %s's vehicle is made, the copy drives it", r.name.c_str());
             }
             else if (now - r.carAskedAt > 5000 && !r.carLost)
@@ -1978,8 +1984,40 @@ namespace
             }
             return r.car.valid();
         }
+        // The driver in it: checked each second, seated again if not (both ways the game has).
+        if (r.ped.valid() && N(IS_PED_IN_VEHICLE))
+        {
+            const bool in = invoke<bool>(N(IS_PED_IN_VEHICLE), r.ped, r.car, false);
+            if (in)
+            {
+                r.notSeatedSince = 0;
+                const Vector3 pc = invoke<Vector3>(N(GET_ENTITY_COORDS), r.ped, false);
+                const Vector3 cc = invoke<Vector3>(N(GET_ENTITY_COORDS), r.car, false);
+                const float dz = pc.z - cc.z;
+                if (dz > -0.5f && dz < 2.0f)
+                    r.seatDz = r.seatDz * 0.9f + dz * 0.1f;
+            }
+            else
+            {
+                if (!r.notSeatedSince)
+                    r.notSeatedSince = now;
+                if (now >= r.seatTryAt)
+                {
+                    r.seatTryAt = now + 1000;
+                    if (N(SEAT_PED))
+                        invokeVoid(N(SEAT_PED), r.ped, r.car, -1);
+                    else
+                        invokeVoid(N(SET_PED_INTO_VEHICLE), r.ped, r.car, -1);
+                }
+                // Not in after 3 s: the copy is at least carried along (never left behind).
+                if (now - r.notSeatedSince > 3000)
+                    Place(r.ped, s);
+            }
+        }
         // Placed where it is shown, its heading, and moving at the player's speed (smooth between frames).
-        Place(r.car, s);
+        Snapshot low = s;
+        low.z -= r.seatDz;
+        Place(r.car, low);
         if (N(SET_ENTITY_VELOCITY))
         {
             const float dt = s.at > before.at ? (s.at - before.at) / 1000.0f : 0.1f;
