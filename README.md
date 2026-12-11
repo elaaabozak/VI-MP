@@ -10,11 +10,11 @@ Multiplayer for [VI-AIO](https://github.com/elaaabozak/VI-AIO) (*in testing*). S
 
 [English](#english) · [Français](#français)
 
-<img width="2559" height="1439" alt="Screenshot 2026-12-11 061158" src="https://github.com/user-attachments/assets/5a021a98-cdd6-40b4-8e19-b565019efdc2" />
-<img width="2558" height="1439" alt="Screenshot 2026-12-11 061223" src="https://github.com/user-attachments/assets/257b83f8-f333-49cb-a29c-b456e81c3b2c" />
-<img width="2559" height="1439" alt="Screenshot 2026-12-11 061154" src="https://github.com/user-attachments/assets/6757aaea-945a-4240-bab2-47571d44c772" />
-<img width="2559" height="1439" alt="Screenshot 2026-12-11 061149" src="https://github.com/user-attachments/assets/a68b9ff6-c4a7-4842-8a74-825c3927d11b" />
-<img width="1906" height="1075" alt="Screenshot 2026-12-11 013950" src="https://github.com/user-attachments/assets/8e5ffae3-8b5c-416f-b1d6-91642d90b9f0" />
+<img width="2559" height="1439" alt="Screenshot 2026-12-11 110216" src="https://github.com/user-attachments/assets/be06b6b0-3471-40e5-82da-cad8a6c7bb10" />
+<img width="2559" height="1439" alt="Screenshot 2026-12-11 110043" src="https://github.com/user-attachments/assets/c10b69a5-b010-49fc-a8bf-9883a37fbc7c" />
+<img width="2559" height="1439" alt="Screenshot 2026-12-11 110039" src="https://github.com/user-attachments/assets/0287cde6-972f-4177-a93f-2deffb0629a3" />
+<img width="2559" height="1439" alt="Screenshot 2026-12-11 110028" src="https://github.com/user-attachments/assets/eaf8c722-83f6-4605-a543-7ed46bc097b0" />
+
 
 ## English
 
