@@ -6,13 +6,14 @@
     struct ServerRow
     {
         std::wstring name, address, mode, desc, country;   // desc: its line under the name; country: 2 letters (FR...)
+        std::vector<std::wstring> resources;               // the server's resources (INFO), shown as tags
         int players = 0, maxPlayers = 0;
         std::atomic<int> ping{ -2 };   // -2 not measured yet, -1 unreachable, else ms
         bool live = false, locked = false;   // live: the server answered INFO (name, players, mode are its own)
         std::string ids;                      // its players' Discord ids (INFO), for friends
         ServerRow() = default;
         ServerRow(const ServerRow& o) : name(o.name), address(o.address), mode(o.mode), desc(o.desc), country(o.country), players(o.players), maxPlayers(o.maxPlayers), ping(o.ping.load()),
-                                        live(o.live), locked(o.locked), ids(o.ids) {}
+                                        live(o.live), locked(o.locked), ids(o.ids), resources(o.resources) {}
         ServerRow& operator=(const ServerRow& o)
         {
             name = o.name;
@@ -26,6 +27,7 @@
             live = o.live;
             locked = o.locked;
             ids = o.ids;
+            resources = o.resources;
             return *this;
         }
     };
@@ -42,6 +44,7 @@
         int ping = -1, players = 0, maxPlayers = 0;
         bool live = false, locked = false;
         std::wstring name, mode, address, desc, country;
+        std::vector<std::wstring> resources;
         std::string ids;
     };
     constexpr UINT kServerInfo = WM_APP + 5;
@@ -334,6 +337,19 @@
                     info.locked = f.size() >= 6 && f[5] == "password";
                     info.desc = f.size() >= 8 ? Widen(f[7]) : std::wstring();
                     info.country = f.size() >= 9 ? Widen(f[8]) : std::wstring();
+                    if (f.size() >= 10)   // its resources, comma separated
+                    {
+                        std::string one;
+                        for (const char ch : f[9] + ",")
+                            if (ch == ',')
+                            {
+                                if (!one.empty() && info.resources.size() < 24)
+                                    info.resources.push_back(Widen(one.substr(0, 24)));
+                                one.clear();
+                            }
+                            else
+                                one += ch;
+                    }
                 }
             }
             closesocket(s);
@@ -495,6 +511,7 @@
         if (!info.mode.empty())
             row.mode = info.mode;
         row.desc = info.desc;
+        row.resources = info.resources;
         row.country.clear();
         for (const wchar_t ch : info.country)
             if (row.country.size() < 2 && std::iswalpha(ch))
@@ -578,6 +595,7 @@
     SOCKET g_net = INVALID_SOCKET;
     HANDLE g_serverProc = nullptr;     // the server Host started
     std::wstring g_lobbyMotd, g_netStatus, g_chatInput, g_discordName;   // g_lobbyName: launcher.cpp
+    std::wstring ShownDiscordName();
     std::vector<std::wstring> g_lobbyPlayers, g_chat;
     // g_mpServer / g_mpSession (launcher.cpp, read by Launch): the server's host:port and our
     // session token (SESSION), handed to the game as VI_MP_SERVER / VI_MP_SESSION for VI-MP.asi.
@@ -730,7 +748,7 @@
             }
             g_net = s;
             PostLine("SERVERADDR\t" + Narrow(host) + ":" + Narrow(port));
-            NetSend(L"HELLO\t1\t" + g_playerName + L"\t" + password + L"\t" + VI_VERSION_WSTR);   // the server refuses another version
+            NetSend(L"HELLO\t1\t" + g_playerName + L"\t" + password + L"\t" + VI_VERSION_WSTR + L"-" + VI_SYNC_REV_W);   // the server refuses another version
             std::string buffer;
             std::vector<char> chunk(64 * 1024);   // big lines too: a server's loading screen files (ASSETDATA)
             for (int n; (n = recv(s, chunk.data(), static_cast<int>(chunk.size()), 0)) > 0;)
@@ -1608,8 +1626,10 @@
         const int w = r.right - r.left, h = r.bottom - r.top;
         if (code.empty())
         {
-            // The server did not set its country: a plain white flag.
+            // The server did not set its country: a white flag with a question mark.
             FillBox(dc, r, 0, RGB(245, 245, 245), 255);
+            SelectObject(dc, g_font.tiny);
+            PlainText(dc, L"?", r, DT_CENTER | DT_VCENTER | DT_SINGLELINE, RGB(70, 40, 90));
             return;
         }
         for (const Flag& f : flags)
@@ -1911,6 +1931,30 @@
                     PlainText(dc, value, RECT{ g_side.left + 110, ly, g_side.right - 20, ly + 22 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kText);
                     ly += 26;
                 }
+                // The resources the server runs, as tags under Access.
+                if (!s.resources.empty() && ly + 50 < g_side.bottom - 10)
+                {
+                    Label(dc, T(L"Resources", L"Ressources"), RECT{ g_side.left + 20, ly + 6, g_side.right - 20, ly + 26 });
+                    ly += 32;
+                    int x = g_side.left + 20;
+                    SelectObject(dc, g_font.normal);
+                    for (const std::wstring& res : s.resources)
+                    {
+                        const int w = TextWidth(dc, g_font.normal, res) + 22;
+                        if (x + w > g_side.right - 20)
+                        {
+                            x = g_side.left + 20;
+                            ly += 32;
+                        }
+                        if (ly + 26 > g_side.bottom - 10)
+                            break;
+                        const RECT tag{ x, ly, x + w, ly + 26 };
+                        FillBox(dc, tag, 0, kWhite, 26);
+                        BoxOutline(dc, tag, 0, kPink, 140, 1);
+                        PlainText(dc, res, tag, DT_CENTER | DT_VCENTER | DT_SINGLELINE, kText);
+                        x += w + 8;
+                    }
+                }
             }
             else
             {
@@ -1972,13 +2016,14 @@
         int x = g_serverList.left;
         const auto pad = [&](const wchar_t* glyph)
         {
-            const RECT g{ x, top + 6, x + 34, bottom - 6 };
+            const int w = std::max(34, TextWidth(dc, g_font.tiny, glyph) + 14);
+            const RECT g{ x, top + 6, x + w, bottom - 6 };
             BoxOutline(dc, g, 6, kWhite, 200, 1);
             SelectObject(dc, g_font.tiny);
             PlainText(dc, glyph, g, DT_CENTER | DT_VCENTER | DT_SINGLELINE, kWhite);
-            x += 42;
+            x += w + 8;
         };
-        pad(L"LB");
+        pad(ShoulderLabel(false));
         const int active = NavIndex();
         for (int i = 0; i < kNavItems; ++i)
         {
@@ -2011,13 +2056,13 @@
             x += w + 4;
         }
         x += 4;
-        pad(L"RB");
+        pad(ShoulderLabel(true));
         // The player at the right end: picture, name, Discord.
         const int right = g_side.right;
         Avatar(dc, RECT{ right - 34, top, right, bottom }, g_playerName, g_discordId);
         SelectObject(dc, g_font.bold);
         PlainText(dc, g_playerName, RECT{ right - 300, top - 2, right - 44, top + 18 }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kWhite);
-        Label(dc, InLobby() ? T(L"On ", L"Sur ") + g_lobbyName : g_discordName.empty() ? std::wstring(T(L"Offline", L"Hors ligne")) : L"Discord : " + g_discordName,
+        Label(dc, InLobby() ? T(L"On ", L"Sur ") + g_lobbyName : g_discordName.empty() ? std::wstring(T(L"Offline", L"Hors ligne")) : L"Discord : " + ShownDiscordName(),
               RECT{ right - 300, top + 16, right - 44, bottom }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, InLobby() ? RGB(120, 225, 160) : kMuted);
         (void)client;
     }
@@ -2066,10 +2111,13 @@
     }
 
     // A small statistic: a square of the accent with its icon, then its name and value.
+    // The Discord name as shown: hidden in streamer mode (Settings).
+    std::wstring ShownDiscordName() { return g_streamer ? std::wstring(T(L"Hidden (streamer mode)", L"Masqué (mode streamer)")) : g_discordName; }
+
     void StatTile(HDC dc, const RECT& r, const wchar_t* icon, const std::wstring& label, const std::wstring& value, COLORREF valueColour = kWhite)
     {
         SoftShadow(dc, r, 0, 10, 5, 110);
-        FillBox(dc, r, 0, kPanel, 228);
+        FillBox(dc, r, 0, kPanel, 120);   // see-through, like the tabs at the top
         BoxOutline(dc, r, 0, kWhite, 22, 1);
         const int side = r.bottom - r.top;
         const RECT sq{ r.left, r.top, r.left + side, r.bottom };
@@ -2088,19 +2136,25 @@
             live += s.live ? 1 : 0;
         StatTile(dc, g_statTiles[0], L"\xE77B", T(L"Player name", L"Pseudo"), g_playerName);
         // Discord: their picture in the square, else the icon.
-        StatTile(dc, g_statTiles[1], L"\xE8F2", L"Discord", g_discordName.empty() ? T(L"Not linked", L"Non lié") : g_discordName, g_discordName.empty() ? kMuted : kWhite);
+        StatTile(dc, g_statTiles[1], L"\xE8F2", L"Discord", g_discordName.empty() ? T(L"Not linked", L"Non lié") : ShownDiscordName(), g_discordName.empty() ? kMuted : kWhite);
+        // The player's own picture on the player tile; the Discord tile keeps Discord's (hidden in streamer mode).
         if (g_myPicture)
         {
-            const RECT& t = g_statTiles[1];
+            const RECT& t = g_statTiles[0];
             DrawCover(dc, RECT{ t.left, t.top, t.left + (t.bottom - t.top), t.bottom }, g_myPicture);
         }
+        if (g_streamer)
+            ;
         else if (const auto it = g_avatars.find(g_discordId); it != g_avatars.end() && it->second)
         {
             const RECT& t = g_statTiles[1];
             DrawCover(dc, RECT{ t.left, t.top, t.left + (t.bottom - t.top), t.bottom }, it->second);
         }
         StatTile(dc, g_statTiles[2], L"\xE774", T(L"Servers", L"Serveurs"), std::to_wstring(ServerCount()) + T(L"  (", L"  (") + std::to_wstring(live) + T(L" online)", L" en ligne)"));
-        StatTile(dc, g_statTiles[3], L"\xE8BD", T(L"Status", L"Statut"), InLobby() ? g_lobbyName : T(L"Offline", L"Hors ligne"), InLobby() ? RGB(120, 225, 160) : kWhite);
+        // Online: signed in with Discord and the server list answers (or on a server).
+        const bool online = InLobby() || (!g_discordName.empty() && g_masterState == 1);
+        StatTile(dc, g_statTiles[3], L"\xE8BD", T(L"Status", L"Statut"), InLobby() ? g_lobbyName : online ? T(L"Online", L"En ligne") : T(L"Offline", L"Hors ligne"),
+                 online ? RGB(120, 225, 160) : kWhite);
         // The two big cards: play online (the server list), host (a server on this PC).
         const wchar_t* labels[2] = { T(L"PLAY ONLINE", L"JOUER EN LIGNE"), T(L"HOST", L"HÉBERGER") };
         const wchar_t* subs[2] = { T(L"The server list: join your friends.", L"La liste des serveurs : rejoignez vos amis."),
@@ -2124,6 +2178,117 @@
     RECT g_accPicture{}, g_accField{}, g_accButtons[2]{};
     Anim g_accAnim[2];
 
+    // --- VI-MP: achievements (this PC: Content\config\vimp_stats.txt) -------------------------
+    // Generic ones, unlocked by playing: servers joined, time in VI-MP, hosting, friends.
+    struct Stats { int joins = 0, hosted = 0; double minutes = 0; std::set<std::string> servers; bool loaded = false; } g_stats;
+
+    void LoadStats()
+    {
+        if (g_stats.loaded)
+            return;
+        g_stats.loaded = true;
+        std::ifstream in(ConfigFile(L"vimp_stats.txt"), std::ios::binary);
+        for (std::string line; std::getline(in, line);)
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            if (line.rfind("joins=", 0) == 0) g_stats.joins = atoi(line.c_str() + 6);
+            else if (line.rfind("hosted=", 0) == 0) g_stats.hosted = atoi(line.c_str() + 7);
+            else if (line.rfind("minutes=", 0) == 0) g_stats.minutes = atof(line.c_str() + 8);
+            else if (line.rfind("server=", 0) == 0) g_stats.servers.insert(line.substr(7));
+        }
+    }
+
+    void SaveStats()
+    {
+        std::ofstream out(ConfigFile(L"vimp_stats.txt"), std::ios::binary | std::ios::trunc);
+        out << "joins=" << g_stats.joins << "\nhosted=" << g_stats.hosted << "\nminutes=" << static_cast<long long>(g_stats.minutes) << "\n";
+        for (const std::string& sv : g_stats.servers)
+            out << "server=" << sv << "\n";
+    }
+
+    void StatJoin(const std::wstring& address)
+    {
+        LoadStats();
+        ++g_stats.joins;
+        g_stats.servers.insert(Narrow(address));
+        SaveStats();
+    }
+    void StatHost()
+    {
+        LoadStats();
+        ++g_stats.hosted;
+        SaveStats();
+    }
+    // A minute in the game (VI-MP's game running), from the launcher's timer.
+    void StatMinute()
+    {
+        LoadStats();
+        g_stats.minutes += 1;
+        SaveStats();
+    }
+
+    struct Achievement { const wchar_t* en; const wchar_t* fr; const wchar_t* aboutEn; const wchar_t* aboutFr; double have, need; };
+
+    std::vector<Achievement> Achievements()
+    {
+        LoadStats();
+        const double servers = static_cast<double>(g_stats.servers.size()), hours = g_stats.minutes / 60.0, friends = static_cast<double>(g_friends.size());
+        return {
+            { L"First steps", L"Premiers pas", L"Join a server", L"Rejoindre un serveur", servers, 1 },
+            { L"Explorer", L"Explorateur", L"Join 10 different servers", L"Rejoindre 10 serveurs différents", servers, 10 },
+            { L"Regular", L"Habitué", L"Join servers 50 times", L"Rejoindre des serveurs 50 fois", static_cast<double>(g_stats.joins), 50 },
+            { L"Getting started", L"Mise en route", L"Play 1 hour", L"Jouer 1 heure", hours, 1 },
+            { L"Veteran", L"Vétéran", L"Play 10 hours", L"Jouer 10 heures", hours, 10 },
+            { L"Legend", L"Légende", L"Play 100 hours", L"Jouer 100 heures", hours, 100 },
+            { L"Host", L"Hôte", L"Host a server", L"Héberger un serveur", static_cast<double>(g_stats.hosted), 1 },
+            { L"Social", L"Sociable", L"Have 5 friends", L"Avoir 5 amis", friends, 5 },
+            { L"Popular", L"Populaire", L"Have 20 friends", L"Avoir 20 amis", friends, 20 },
+        };
+    }
+
+    // Under the profile: the achievements as tiles, unlocked ones in colour, the others with their progress.
+    void PaintAchievements(HDC dc, int top)
+    {
+        const std::vector<Achievement> list = Achievements();
+        int unlocked = 0;
+        for (const Achievement& a : list)
+            unlocked += a.have >= a.need ? 1 : 0;
+        Rule(dc, g_serverList.left + 10, g_serverList.right - 10, top, 26);
+        Label(dc, T(L"Achievements", L"Succès"), RECT{ g_serverList.left + 24, top + 12, g_serverList.right - 24, top + 32 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, kSoftPink);
+        Label(dc, std::to_wstring(unlocked) + L" / " + std::to_wstring(list.size()), RECT{ g_serverList.left + 24, top + 12, g_serverList.right - 24, top + 32 },
+              DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        const int cols = 3, gap = 12, left = g_serverList.left + 20, width = g_serverList.right - 20 - left;
+        const int w = (width - gap * (cols - 1)) / cols, h = 64;
+        for (std::size_t i = 0; i < list.size(); ++i)
+        {
+            const Achievement& a = list[i];
+            const int x = left + static_cast<int>(i % cols) * (w + gap), y = top + 44 + static_cast<int>(i / cols) * (h + gap);
+            if (y + h > g_serverList.bottom - 10)
+                break;
+            const RECT r{ x, y, x + w, y + h };
+            const bool done = a.have >= a.need;
+            if (done)
+                BoxShape(dc, r, 0, kPink, kPurple, 200, 200);
+            else
+                FillBox(dc, r, 0, kWhite, 14);
+            BoxOutline(dc, r, 0, kWhite, static_cast<BYTE>(done ? 90 : 30), 1);
+            SelectObject(dc, g_font.icon);
+            PlainText(dc, done ? L"\xE735" : L"\xE72E", RECT{ r.left + 10, r.top, r.left + 40, r.bottom }, DT_CENTER | DT_VCENTER | DT_SINGLELINE, done ? kWhite : kMuted);
+            SelectObject(dc, g_font.bold);
+            PlainText(dc, T(a.en, a.fr), RECT{ r.left + 48, r.top + 10, r.right - 10, r.top + 32 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, done ? kWhite : kText);
+            SelectObject(dc, g_font.normal);
+            std::wstring sub = T(a.aboutEn, a.aboutFr);
+            if (!done)
+            {
+                wchar_t p[48];
+                swprintf_s(p, L"  (%d / %d)", static_cast<int>(a.have), static_cast<int>(a.need));
+                sub += p;
+            }
+            PlainText(dc, sub, RECT{ r.left + 48, r.top + 32, r.right - 10, r.bottom - 8 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, done ? kWhite : kMuted);
+        }
+    }
+
     void PaintAccount(HDC dc)
     {
         Panel(dc, g_serverList);
@@ -2137,7 +2302,7 @@
         PlainText(dc, g_playerName, RECT{ g_accPicture.left - 40, g_accPicture.bottom + 12, g_accPicture.right + 40, g_accPicture.bottom + 52 },
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kWhite);
         SelectObject(dc, g_font.normal);
-        PlainText(dc, g_discordName.empty() ? std::wstring(T(L"Discord: not linked", L"Discord : non lié")) : L"Discord : " + g_discordName,
+        PlainText(dc, g_discordName.empty() ? std::wstring(T(L"Discord: not linked", L"Discord : non lié")) : L"Discord : " + ShownDiscordName(),
                   RECT{ g_accPicture.left - 40, g_accPicture.bottom + 52, g_accPicture.right + 40, g_accPicture.bottom + 76 }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kMuted);
         // The in-game name.
         const int fx = g_accField.left;
@@ -2162,16 +2327,43 @@
         for (int b = 0; b < 2; ++b)
             Button(dc, g_accButtons[b], labels[b], g_font.bold, b == 0, g_accAnim[b].hover, g_accAnim[b].press);
         RECT side{ g_side.left + 20, g_accButtons[1].bottom + 20, g_side.right - 20, g_side.bottom - 14 };
+        PaintAchievements(dc, g_accPicture.bottom + 96);
         SetTextColor(dc, kMuted);
         DrawTextW(dc, g_myPicture ? T(L"Your picture is kept on this PC (PNG, JPEG...). Square ones look best.",
                                       L"Votre image est enregistrée sur ce PC (PNG, JPEG...). Les images carrées rendent le mieux.")
                                   : T(L"No picture chosen: your Discord picture is used.", L"Aucune image choisie : votre photo Discord est utilisée."),
                   -1, &side, DT_LEFT | DT_WORDBREAK);
+        // The Discord account, apart: shown, never changed here (sign-in decides it). Hidden in streamer mode.
+        const int dy = g_accButtons[1].bottom + 110;
+        Rule(dc, g_side.left + 20, g_side.right - 20, dy, 26);
+        Label(dc, L"Discord", RECT{ g_side.left + 20, dy + 12, g_side.right - 20, dy + 32 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, kSoftPink);
+        const std::pair<std::wstring, std::wstring> rows[] = {
+            { T(L"Name", L"Nom"), g_discordName.empty() ? std::wstring(T(L"Not linked", L"Non lié")) : ShownDiscordName() },
+            { L"ID", g_discordId.empty() ? std::wstring(L"\x2014") : g_streamer ? std::wstring(T(L"Hidden", L"Masqué")) : Widen(g_discordId) } };
+        // As the settings' rows: the name on the left, the value on the right, a thin line under each.
+        int ry = dy + 40;
+        for (const auto& [key, value] : rows)
+        {
+            const RECT row{ g_side.left + 12, ry, g_side.right - 12, ry + 42 };
+            FillBox(dc, row, 0, kWhite, 14);
+            BlendRect(dc, RECT{ row.left, row.bottom - 1, row.right, row.bottom }, kWhite, 40);
+            SelectObject(dc, g_font.normal);
+            PlainText(dc, key, RECT{ row.left + 14, row.top, row.left + 120, row.bottom }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, RGB(240, 232, 245));
+            PlainText(dc, value, RECT{ row.left + 120, row.top, row.right - 14, row.bottom }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kWhite);
+            ry += 46;
+        }
+        RECT discordNote{ g_side.left + 20, ry + 6, g_side.right - 20, g_side.bottom - 14 };
+        SelectObject(dc, g_font.normal);
+        SetTextColor(dc, kMuted);
+        DrawTextW(dc, T(L"Your Discord account (sign-in): it cannot be changed here. Streamer mode (Settings) hides it.",
+                        L"Votre compte Discord (connexion) : il ne se modifie pas ici. Le mode streamer (Paramètres) le masque."),
+                  -1, &discordNote, DT_LEFT | DT_WORDBREAK);
     }
 
     // --- VI-MP: friends ----------------------------------------------------------------------
     std::wstring g_friendInput;        // a Discord id to add
     int g_friendFocus = 0;             // 0..n-1 friends, n the id field, n+1 Add, n+2 Refresh
+    int g_friendScroll = 0;            // the first friend shown (more friends than rows: a scroll bar)
     RECT g_friendField{}, g_friendButtons[2]{};
     Anim g_friendAnim[2];
     std::vector<RECT> g_friendJoin, g_friendRemove;   // per friend (empty rect: none)
@@ -2205,10 +2397,20 @@
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rank(g_friends[a]) > rank(g_friends[b]); });
         g_friendJoin.assign(g_friends.size(), RECT{});
         g_friendRemove.assign(g_friends.size(), RECT{});
-        const int shown = std::min(static_cast<int>(order.size()), VisibleFriends());
+        g_friendScroll = std::clamp(g_friendScroll, 0, std::max(0, static_cast<int>(order.size()) - VisibleFriends()));
+        const int shown = std::min(static_cast<int>(order.size()) - g_friendScroll, VisibleFriends());
+        if (static_cast<int>(order.size()) > VisibleFriends())
+        {
+            // The scroll bar (wheel, or Up / Down past the ends).
+            const RECT track{ g_serverList.right - 8, g_serverList.top + 60, g_serverList.right - 4, g_serverList.bottom - 10 };
+            FillBox(dc, track, 0, kWhite, 22);
+            const int th = track.bottom - track.top, total = static_cast<int>(order.size()), vis = VisibleFriends();
+            const int h = std::max(30, th * vis / total), y = track.top + (th - h) * g_friendScroll / std::max(1, total - vis);
+            FillBox(dc, RECT{ track.left, y, track.right, y + h }, 0, kWhite, 120);
+        }
         for (int k = 0; k < shown; ++k)
         {
-            const int i = order[k];
+            const int i = order[k + g_friendScroll];
             const Friend& f = g_friends[i];
             const RECT r = FriendRect(k);
             const bool focus = g_friendFocus == k;
@@ -2292,7 +2494,7 @@
         case InitState::Checking: line = T(L"Checking your Discord account...", L"Vérification de votre compte Discord..."); break;
         case InitState::Browser: line = T(L"Sign in with Discord in your browser (Authorize), then come back here.", L"Connectez-vous avec Discord dans votre navigateur (Autoriser), puis revenez ici."); break;
         case InitState::Failed: line = g_initError; break;
-        default: line = T(L"Signed in as ", L"Connecté en tant que ") + g_discordName; break;
+        default: line = T(L"Signed in as ", L"Connecté en tant que ") + ShownDiscordName(); break;
         }
         SelectObject(dc, g_font.big);
         PlainText(dc, line, RECT{ 40, cy - 6, client.right - 40, cy + 26 }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,

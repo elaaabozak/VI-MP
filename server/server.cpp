@@ -73,6 +73,9 @@ namespace fs = std::filesystem;
 #else
 #define VI_VERSION_STR "0.0.0"
 #endif
+#ifndef VI_SYNC_REV
+#define VI_SYNC_REV "s0"
+#endif
 
 namespace
 {
@@ -539,6 +542,21 @@ namespace
     // A lobby connection that has joined: its id and session token for its game (SESSION).
     std::string PublicId();
     std::string WorldLine();
+    // The resources server.cfg starts ("ensure"), comma separated, for the server list's details.
+    std::string ResourceList()
+    {
+        std::string out;
+        for (const std::string& r : g_cfg.resources)
+        {
+            std::string clean;
+            for (const char ch : r)
+                if (ch != '\t' && ch != ',' && ch != '\r' && ch != '\n')
+                    clean += ch;
+            if (!clean.empty() && out.size() + clean.size() < 600)
+                out += (out.empty() ? "" : ",") + clean;
+        }
+        return out;
+    }
     void Joined(Client& c)
     {
         c.joined = true;
@@ -1545,7 +1563,7 @@ namespace
                         }
                         Send(*c, "INFO\t" + std::to_string(JoinedCount()) + "\t" + std::to_string(g_cfg.maxPlayers) + "\t" + g_cfg.name + "\t" + g_cfg.mode +
                                      "\t" + (g_cfg.password.empty() ? "open" : "password") + "\t" + ids + "\t" +
-                                     (g_cfg.description.empty() ? g_cfg.motd : g_cfg.description) + "\t" + g_cfg.country);
+                                     (g_cfg.description.empty() ? g_cfg.motd : g_cfg.description) + "\t" + g_cfg.country + "\t" + ResourceList());
                     }
                     goto done;
                 }
@@ -1597,14 +1615,27 @@ namespace
                     const std::string what = arg.substr(0, arg.find('\t')), rest = arg.find('\t') == std::string::npos ? std::string() : Trim(arg.substr(arg.find('\t') + 1));
                     if (!staff(g_cfg.admins) && !staff(g_cfg.moderators))
                         Send(*c, "ADMINMSG\tNot staff on this server.");
-                    else if ((what == "kick" || what == "ban") && !rest.empty())
+                    else if (what == "bans")
+                    {
+                        // The ban list, back to the menu (Discord id, name, IP), the first 20.
+                        std::vector<std::vector<std::string>> bans;
+                        {
+                            std::lock_guard<std::mutex> l(g_banLock);
+                            bans = ReadBans();
+                        }
+                        Send(*c, "ADMINMSG\t" + std::to_string(bans.size()) + " banned (unban <Discord id or IP>)");
+                        for (std::size_t i = 0; i < bans.size() && i < 20; ++i)
+                            Send(*c, "ADMINMSG\t  " + (bans[i][0].empty() ? std::string("-") : bans[i][0]) + "  " + Clean(bans[i][1], 40) + "  IP " +
+                                         (bans[i][3].empty() ? std::string("-") : bans[i][3]));
+                    }
+                    else if ((what == "kick" || what == "ban" || what == "unban") && !rest.empty())
                     {
                         Log(c->name + " (staff, Discord " + c->discordId + "): " + what + " " + rest);
                         ConsoleCommand(what + " " + rest);
                         Send(*c, "ADMINMSG\tDone: " + what + " " + rest);
                     }
                     else
-                        Send(*c, "ADMINMSG\tUse: kick <id> [reason]  /  ban <id> [reason]");
+                        Send(*c, "ADMINMSG\tUse: kick <id> [reason]  /  ban <id> [reason]  /  bans  /  unban <Discord id or IP>");
                     continue;
                 }
                 if (cmd == "HELLO" && !helloed)
@@ -1626,7 +1657,7 @@ namespace
                     // The same VI-AIO version on both sides, else refused, saying which side to update.
                     {
                         const std::string theirs = f.size() > 3 ? Trim(f[3]) : std::string();
-                        const std::string ours = VI_VERSION_STR;
+                        const std::string ours = std::string(VI_VERSION_STR) + "-" + VI_SYNC_REV;
                         if (theirs != ours)
                         {
                             const auto parts = [](const std::string& v) {
@@ -1634,7 +1665,7 @@ namespace
                                 sscanf(v.c_str(), "%d.%d.%d", &a, &b, &d);
                                 return a * 1000000 + b * 1000 + d;
                             };
-                            const bool clientOld = theirs.empty() || parts(theirs) < parts(ours);
+                            const bool clientOld = theirs.empty() || parts(theirs) < parts(ours) || (parts(theirs) == parts(ours) && theirs < ours);
                             Send(*c, std::string("KICK\tVersion mismatch: this server runs VI-AIO ") + ours + ", you have " + (theirs.empty() ? std::string("an older one") : theirs) +
                                          (clientOld ? ". Update VI-AIO to join." : ". The server must be updated: tell its owner.") +
                                          "  /  Versions différentes : ce serveur est en VI-AIO " + ours + ", vous avez " + (theirs.empty() ? std::string("une version plus ancienne") : theirs) +

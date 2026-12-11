@@ -105,6 +105,12 @@ namespace
         // The player handed to another ped (the game's switch between its playable characters; nanoeray's
         // trainer, MIT): (player index, ped, 0, 1, 1).
         { "_CHANGE_PLAYER_TO_PED",                0x0AB768C90340657Cull, 0 },
+        { "_GET_PED_FROM_INDEXED_ITEM",           0xBF98232BC004EAACull, 0 },   // (item) -> Entity
+        { "GET_ENTITY_POPULATION_TYPE",           0x492847A4521D779Dull, 0 },   // (Entity) -> int
+        // The map's icons (VISE's 1.0.2.1 map notes, MIT): the radar's blips by category, hidden.
+        { "_GET_RADAR_BLIPS_BY_CATEGORY",         0x85C1827BF34DD7A0ull, 0 },   // (8 arrays: categories 0-6, 12)
+        { "DOES_BLIP_EXIST",                      0xBF7F4C4E327D05E8ull, 0 },   // (i32) -> bool
+        { "SET_BLIP_SCALE",                       0x84D05DA82C78BBE9ull, 0 },   // (i32, float) -> bool
     };
     enum NativeId { PLAYER_PED_ID, GET_ENTITY_COORDS, GET_ENTITY_HEADING, GET_ENTITY_HEALTH, GET_ENTITY_MODEL, REQUEST_MODEL,
                     HAS_MODEL_LOADED, VI_CREATE_PED_ASYNC, DOES_ENTITY_EXIST, DELETE_ENTITY, SET_ENTITY_COORDS_NO_OFFSET,
@@ -115,7 +121,8 @@ namespace
                     SET_MISSION_FLAG, SET_MAX_WANTED_LEVEL, THREAD_ITERATOR_RESET, THREAD_ITERATOR_NEXT, NAME_OF_SCRIPT, ID_OF_THIS_THREAD,
                     TERMINATE_THREAD, SET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH, IS_ENTITY_DEAD, RESURRECT_PED, SET_PED_MONEY, HAS_DAMAGED_BY, CLEAR_LAST_DAMAGE,
                     CREATE_ITEMSET, DESTROY_ITEMSET, GET_ITEMSET_SIZE, GET_INDEXED_ITEM_IN_ITEMSET, GET_ENTITIES_NEAR_POINT,
-                    GET_VEHICLE_FROM_INDEXED_ITEM, CHANGE_PLAYER_TO_PED, kNatives };
+                    GET_VEHICLE_FROM_INDEXED_ITEM, CHANGE_PLAYER_TO_PED, GET_PED_FROM_INDEXED_ITEM,
+                    GET_ENTITY_POPULATION_TYPE, GET_RADAR_BLIPS, DOES_BLIP_EXIST, SET_BLIP_SCALE, kNatives };
     static_assert(sizeof(g_nat) / sizeof(g_nat[0]) == kNatives, "one hash per NativeId");
 
     UINT64 N(NativeId id) { return g_nat[id].hash; }
@@ -196,7 +203,7 @@ namespace
     }
 
     // --- Shared state (network thread <-> script fiber) -------------------------------------------
-    struct Snapshot { ULONGLONG at; float x, y, z, heading, speed; UINT64 vehicle = 0; int health = 1; };   // health <= 0: dead   // vehicle: its model key, 0 on foot
+    struct Snapshot { ULONGLONG at; float x, y, z, heading, speed; UINT64 vehicle = 0; int health = 1; int owner = 0; };   // owner: in that player's vehicle (a passenger, or driving it)   // health <= 0: dead   // vehicle: its model key, 0 on foot
     struct Remote
     {
         std::string name;
@@ -223,14 +230,21 @@ namespace
         float carX = 0, carY = 0, carZ = 0;
         int copyHealth = 0;   // the copy's health as made: anything less was done here (a hit to send)
         bool dead = false;    // shown dead (the player's health at 0), until they are back
+        Entity seatedIn{};    // the vehicle the copy was seated in as a passenger
     };
 
     std::mutex g_lock;
     std::map<int, Remote> g_remotes;   // by player id
-    struct Local { bool valid = false; float x = 0, y = 0, z = 0, heading = 0, speed = 0; ULONGLONG seq = 0; UINT64 vehicle = 0; int health = 1; } g_local;
+    struct Local { bool valid = false; float x = 0, y = 0, z = 0, heading = 0, speed = 0; ULONGLONG seq = 0; UINT64 vehicle = 0; int health = 1; int owner = 0; } g_local;
     std::deque<std::pair<int, int>> g_hurt;   // HURT from the server: (attacker, damage), for the fiber
     std::deque<std::string> g_hits;           // HIT to send: our shots on the others' copies
-    Entity g_myCar{};   // the vehicle this player sits in (script fiber), never taken for another's
+    struct Parked { Entity car; UINT64 model; };   // vehicles the others left (script fiber)
+    std::vector<Parked> g_parked;
+    Entity g_myCar{}, g_myLastCar{};   // the vehicle this player sits in, and the last one (kept by the world clean-up)
+    std::vector<Entity> g_keepEntities;   // never removed by the world clean-up (admin vehicles, the story ped, our own)
+    struct AdminSpawn { float x, y, z; ULONGLONG at; };
+    std::vector<AdminSpawn> g_adminSpawns;   // where an admin vehicle was asked: the vehicle found there is kept
+    bool SameEntity(const Entity& a, const Entity& b) { return a.valid() && a.type == b.type && a.id == b.id; }   // the vehicle this player sits in (script fiber), never taken for another's
     int g_myId = 0;
     // The admin menu (vimp_admin.inc): this player's role on the server (ROLE: 1 moderator, 2 admin),
     // the server's answers to show (ADMINMSG) and the menu's commands to send (ADMIN). Under g_lock.
@@ -270,7 +284,7 @@ namespace
             const int id = atoi(f[1].c_str());
             Snapshot s{ GetTickCount64(), (float)atof(f[3].c_str()), (float)atof(f[4].c_str()), (float)atof(f[5].c_str()),
                         (float)atof(f[6].c_str()), (float)atof(f[7].c_str()), f.size() >= 9 ? _strtoui64(f[8].c_str(), nullptr, 10) : 0,
-                        f.size() >= 10 ? atoi(f[9].c_str()) : 1 };
+                        f.size() >= 10 ? atoi(f[9].c_str()) : 1, f.size() >= 11 ? atoi(f[10].c_str()) : 0 };
             std::lock_guard<std::mutex> l(g_lock);
             Remote& r = g_remotes[id];
             if (r.snaps.empty())
@@ -397,6 +411,95 @@ namespace
         return send(s, data.data(), static_cast<int>(data.size()), 0) == static_cast<int>(data.size());
     }
 
+    // Connection lost (after having been in): a box over the game, "waiting for the server", with the
+    // seconds left before the game closes; gone when the server is back.
+    std::atomic<ULONGLONG> g_lostSince{ 0 };
+
+    LRESULT CALLBACK LostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        if (msg == WM_TIMER)
+        {
+            const ULONGLONG since = g_lostSince.load();
+            HWND game = nullptr;
+            EnumWindows([](HWND h, LPARAM out) -> BOOL
+            {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(h, &pid);
+                wchar_t cls[64] = {};
+                GetClassNameW(h, cls, 64);
+                if (pid == GetCurrentProcessId() && IsWindowVisible(h) && !GetWindow(h, GW_OWNER) && wcscmp(cls, L"VI-MP lost") != 0 &&
+                    wcscmp(cls, L"VI-MP admin") != 0)
+                {
+                    *reinterpret_cast<HWND*>(out) = h;
+                    return FALSE;
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&game));
+            RECT gr{};
+            if (!since || !game || !GetWindowRect(game, &gr))
+            {
+                if (IsWindowVisible(hwnd))
+                    ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            const int w = 520, h = 120;
+            SetWindowPos(hwnd, HWND_TOPMOST, (gr.left + gr.right - w) / 2, gr.top + (gr.bottom - gr.top) / 3, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (msg == WM_PAINT)
+        {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT c;
+            GetClientRect(hwnd, &c);
+            HBRUSH bg = CreateSolidBrush(RGB(40, 16, 52));
+            FillRect(dc, &c, bg);
+            DeleteObject(bg);
+            HBRUSH pink = CreateSolidBrush(RGB(233, 30, 140));
+            RECT bar{ 0, 0, c.right, 3 };
+            FillRect(dc, &bar, pink);
+            DeleteObject(pink);
+            SetBkMode(dc, TRANSPARENT);
+            const ULONGLONG since = g_lostSince.load();
+            const int left = since ? std::max(0, 15 - static_cast<int>((GetTickCount64() - since) / 1000)) : 15;
+            HFONT big = CreateFontW(-24, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Bahnschrift SemiBold Condensed");
+            HFONT small = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+            HGDIOBJ old = SelectObject(dc, big);
+            SetTextColor(dc, RGB(255, 255, 255));
+            RECT t{ 20, 14, c.right - 20, 50 };
+            DrawTextW(dc, L"CONNECTION LOST  \x2022  CONNEXION PERDUE", -1, &t, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            SelectObject(dc, small);
+            SetTextColor(dc, RGB(255, 190, 225));
+            wchar_t line[200];
+            swprintf_s(line, L"Waiting for the server: the game closes in %d s.\nEn attente du serveur : le jeu se ferme dans %d s.", left, left);
+            RECT r{ 20, 54, c.right - 20, c.bottom - 10 };
+            DrawTextW(dc, line, -1, &r, DT_LEFT);
+            SelectObject(dc, old);
+            DeleteObject(big);
+            DeleteObject(small);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    DWORD WINAPI LostThread(LPVOID)
+    {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = LostProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"VI-MP lost";
+        RegisterClassW(&wc);
+        HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, wc.lpszClassName, L"VI-MP", WS_POPUP,
+                                    0, 0, 520, 120, nullptr, nullptr, wc.hInstance, nullptr);
+        SetTimer(hwnd, 1, 250, nullptr);
+        MSG m;
+        while (GetMessageW(&m, nullptr, 0, 0) > 0)
+            DispatchMessageW(&m);
+        return 0;
+    }
+
     // The network thread: connect, GAME <token>, then 20 Hz POS out and lines in; reconnects on loss.
     DWORD WINAPI NetThread(LPVOID)
     {
@@ -412,10 +515,9 @@ namespace
                 // as leaving the server would; no one stays alone in a dead session.
                 if (lostAt && GetTickCount64() - lostAt > 15000)
                 {
+                    // (The box counted down; the game closes now.)
                     Log("VI-MP: the server %s is gone, the game closes", g_server.c_str());
                     g_stop = true;
-                    MessageBoxW(nullptr, L"VI-MP\n\nConnection to the server lost (the server was closed or cannot be reached).\n\nConnexion au serveur perdue (le serveur a été fermé ou est injoignable).",
-                                L"VI-MP", MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
                     TerminateProcess(GetCurrentProcess(), 0);
                 }
                 Log("VI-MP: cannot reach %s, retrying in %lu s", g_server.c_str(), backoff / 1000);
@@ -424,6 +526,7 @@ namespace
             }
             backoff = 1000;
             lostAt = 0;
+            g_lostSince = 0;
             SendLine(s, "GAME\t" + g_session);
             std::string buffer;
             ULONGLONG sentSeq = 0, nextSend = 0;
@@ -482,7 +585,7 @@ namespace
                     {
                         sentSeq = me.seq;
                         char line[160];
-                        sprintf_s(line, "POS\t%.3f\t%.3f\t%.3f\t%.2f\t%.3f\t%llu\t%d", me.x, me.y, me.z, me.heading, me.speed, me.vehicle, me.health);
+                        sprintf_s(line, "POS\t%.3f\t%.3f\t%.3f\t%.2f\t%.3f\t%llu\t%d\t%d", me.x, me.y, me.z, me.heading, me.speed, me.vehicle, me.health, me.owner);
                         alive = SendLine(s, line);
                     }
                 }
@@ -492,6 +595,14 @@ namespace
             {
                 Log("VI-MP: connection to %s lost, reconnecting", g_server.c_str());
                 lostAt = GetTickCount64();
+                g_lostSince = lostAt;
+                static bool boxStarted = false;
+                if (!boxStarted)
+                {
+                    boxStarted = true;
+                    if (HANDLE t = CreateThread(nullptr, 0, LostThread, nullptr, 0, nullptr))
+                        CloseHandle(t);
+                }
                 std::lock_guard<std::mutex> l(g_lock);
                 for (auto& [id, r] : g_remotes)
                     r.gone = true;
@@ -523,7 +634,7 @@ namespace
                 const Snapshot& b = snaps[i];
                 const float t = b.at > a.at ? static_cast<float>(at - a.at) / static_cast<float>(b.at - a.at) : 1.0f;
                 out = { at, a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, LerpAngle(a.heading, b.heading, t),
-                        a.speed + (b.speed - a.speed) * t, b.vehicle, b.health };
+                        a.speed + (b.speed - a.speed) * t, b.vehicle, b.health, b.owner };
                 return true;
             }
         // Newer than the last one (a late or lost packet): carried on along its last velocity for up to
@@ -919,6 +1030,10 @@ namespace
             r.nextTask = 0;
             return;
         }
+        // Off by more than 0.8 m: pulled a little toward the right place every frame (12 %), so the copy
+        // catches up smoothly instead of being put back at once (seen as teleports) or drifting away.
+        if (err > 0.8f)
+            invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), r.ped, Vector3{ cur.x + dx * 0.12f, cur.y + dy * 0.12f, cur.z + dz * 0.12f, 0 }, false, false, 0, -1.0f);
         if (blend == r.blend && now < r.nextTask)
             return;
         r.nextTask = now + 150;
@@ -936,6 +1051,8 @@ namespace
     // The server's character for this player too (not Lucia or Jason): a ped of that model is made where
     // the player stands (as the others' copies are), the player is handed to it and the story character's
     // ped hidden. Again if the game gives the story character back (a respawn); five tries at most.
+    bool g_ownModelDone = false;   // this player is the server's character (or will not be)
+
     void OwnModel(const Entity& ped, const Vector3& p, float heading, ULONGLONG now)
     {
         static Remote self;
@@ -947,25 +1064,35 @@ namespace
             want = g_world.model;
         }
         if (!want || !N(CHANGE_PLAYER_TO_PED) || !N(GET_ENTITY_MODEL) || tries >= 5)
+        {
+            g_ownModelDone = true;
             return;
+        }
         if (!self.ped.valid() && !self.strong)
         {
             if (now < nextCheck)
                 return;
             nextCheck = now + 2000;
             if (invoke<UINT64>(N(GET_ENTITY_MODEL), ped) == want)
+            {
+                g_ownModelDone = true;
                 return;
+            }
         }
         self.name = "this player";
         self.model = want;
         if (!self.ped.valid())
         {
             Spawn(0, self, Snapshot{ now, p.x, p.y, p.z, heading, 0 }, now);
+            if (self.ped.valid())
+                g_keepEntities.push_back(self.ped);
             return;
         }
         ++tries;
         Entity made = self.ped;
         self.ped = Entity{};
+        g_keepEntities.push_back(made);   // never taken for a passer-by by the clean-up
+        g_keepEntities.push_back(ped);    // the story character's ped (hidden, kept)
         const bool ok = (invoke<int>(N(CHANGE_PLAYER_TO_PED), 0, made, 0, 1, 1) & 0xFF) != 0;
         Log("VI-MP: this player is now model %016llX (%s, try %d)", want, ok ? "switched" : "the game refused", tries);
         if (ok)
@@ -1135,6 +1262,147 @@ namespace
         return name == pattern;
     }
 
+    int EntitiesNearGuarded(float x, float y, float z, float radius, int type, Entity* out, int max);
+
+    // ambient_peds = off: the game's own passers-by and traffic, parked cars included, removed around the
+    // player twice a second (the densities at 0 do not stop all of them: they came back as the player
+    // moved). Never the player, the others' copies, their vehicles or a vehicle someone sits in. Which
+    // population types the game uses is logged once in a while (to tune it).
+    void ClearAmbient(ULONGLONG now)
+    {
+        static ULONGLONG next = 0, nextLog = 0;
+        static bool broken = false;
+        if (broken || now < next || !N(CREATE_ITEMSET) || !N(GET_ENTITIES_NEAR_POINT) || !N(GET_ENTITY_POPULATION_TYPE) || !N(PLAYER_PED_ID))
+            return;
+        next = now + 500;
+        const Entity me = invoke<Entity>(N(PLAYER_PED_ID));
+        if (!me.valid())
+            return;
+        const Vector3 p = invoke<Vector3>(N(GET_ENTITY_COORDS), me, false);
+        std::vector<Entity> keep{ me, g_myCar, g_myLastCar };
+        keep.insert(keep.end(), g_keepEntities.begin(), g_keepEntities.end());
+        g_adminSpawns.erase(std::remove_if(g_adminSpawns.begin(), g_adminSpawns.end(), [&](const AdminSpawn& a) { return now - a.at > 15000; }),
+                            g_adminSpawns.end());
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            for (const auto& [id, r] : g_remotes)
+            {
+                keep.push_back(r.ped);
+                keep.push_back(r.car);
+            }
+            for (const Parked& pk : g_parked)
+                keep.push_back(pk.car);
+        }
+        int byType[16]{}, removed = 0;
+        for (int type : { 2, 1 })
+        {
+            Entity found[160]{};
+            const int n = EntitiesNearGuarded(p.x, p.y, p.z, 200.0f, type, found, 160);
+            if (n < 0)
+            {
+                broken = true;
+                Log("VI-MP: world: the search near the player faulted, ambient removal off until restart");
+                return;
+            }
+            for (int i = 0; i < n; ++i)
+            {
+                bool known = false;
+                for (const Entity& k : keep)
+                    known = known || SameEntity(k, found[i]);
+                if (known)
+                    continue;
+                // A vehicle an admin just asked for (/car): kept from now on.
+                if (type == 2 && !g_adminSpawns.empty())
+                {
+                    const Vector3 c = invoke<Vector3>(N(GET_ENTITY_COORDS), found[i], false);
+                    bool asked = false;
+                    for (const AdminSpawn& a : g_adminSpawns)
+                        asked = asked || (c.x - a.x) * (c.x - a.x) + (c.y - a.y) * (c.y - a.y) < 64.0f;
+                    if (asked)
+                    {
+                        g_keepEntities.push_back(found[i]);
+                        continue;
+                    }
+                }
+                const int pop = invoke<int>(N(GET_ENTITY_POPULATION_TYPE), found[i]);
+                ++byType[pop >= 0 && pop < 16 ? pop : 15];
+                // Everything of the game's own: passers-by, scenario peds, traffic, parked cars, police
+                // (only the players, their vehicles and admin vehicles stay).
+                {
+                    Entity e = found[i];
+                    DeletePed(e);   // DELETE_ENTITY: any entity
+                    ++removed;
+                }
+            }
+        }
+        if (now >= nextLog)
+        {
+            nextLog = now + 30000;
+            Log("VI-MP: world: %d of the game's own removed near the player (population types 0..7: %d %d %d %d %d %d %d %d)", removed,
+                byType[0], byType[1], byType[2], byType[3], byType[4], byType[5], byType[6], byType[7]);
+        }
+    }
+
+    // story = off: the icons the game puts on the map and the minimap (shops, missions, activities...),
+    // read from the radar's lists and shrunk to nothing. Under a guard: the lists' layout is VISE's reading
+    // (script arrays: the count, then the blips). Counts logged once in a while.
+    UINT64 g_blipLists[8][257];
+    bool HideBlipsGuarded(int* seen, int* hidden)
+    {
+        __try
+        {
+            for (auto& list : g_blipLists)
+            {
+                memset(list, 0, sizeof(list));
+                list[0] = 256;
+            }
+            nativeInit(N(GET_RADAR_BLIPS));
+            for (auto& list : g_blipLists)
+                nativePush64(reinterpret_cast<UINT64>(list));
+            nativeCall();
+            for (auto& list : g_blipLists)
+            {
+                const int n = static_cast<int>(list[0] > 256 ? 256 : list[0]);
+                *seen += n;
+                for (int i = 1; i <= n; ++i)
+                {
+                    const int blip = static_cast<int>(list[i]);
+                    if (blip && invoke<bool>(N(DOES_BLIP_EXIST), blip))
+                    {
+                        invoke<bool>(N(SET_BLIP_SCALE), blip, 0.0f);
+                        ++*hidden;
+                    }
+                }
+            }
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    void HideBlips(ULONGLONG now)
+    {
+        static ULONGLONG next = 0, nextLog = 0;
+        static bool broken = false;
+        if (broken || now < next || !N(GET_RADAR_BLIPS) || !N(DOES_BLIP_EXIST) || !N(SET_BLIP_SCALE))
+            return;
+        next = now + 2000;
+        int seen = 0, hidden = 0;
+        if (!HideBlipsGuarded(&seen, &hidden))
+        {
+            broken = true;
+            Log("VI-MP: map icons: reading the radar's lists faulted, off until restart");
+            return;
+        }
+        if (now >= nextLog)
+        {
+            nextLog = now + 30000;
+            Log("VI-MP: map icons: %d listed, %d hidden", seen, hidden);
+        }
+    }
+
     // Every frame in the world, online. Passers-by and traffic: none unless the server allows them (all that
     // remains are the players and their vehicles, the same for everyone). The story: no mission can start
     // (the mission flag held), no police, and its scripts stopped (once a second, listed once in the log).
@@ -1154,6 +1422,7 @@ namespace
                     invokeVoid(N(id), 0.0f);
             if (N(SET_SCENARIO_PED_DENSITY))
                 invokeVoid(N(SET_SCENARIO_PED_DENSITY), 0.0f, 0.0f);
+            ClearAmbient(now);
         }
         static ULONGLONG nextSweep = 0;
         static bool listed = false;
@@ -1166,6 +1435,7 @@ namespace
                 invokeVoid(N(SET_MISSION_FLAG), true);
             if (N(SET_MAX_WANTED_LEVEL))
                 invokeVoid(N(SET_MAX_WANTED_LEVEL), 0);
+            HideBlips(now);
             // No money in multiplayer: the player carries none.
             if (N(SET_PED_MONEY) && N(PLAYER_PED_ID))
                 invokeVoid(N(SET_PED_MONEY), invoke<Entity>(N(PLAYER_PED_ID)), 0);
@@ -1247,7 +1517,21 @@ namespace
                     Spawn(it->first, r, s, now);
                 else if (Fight(it->first, r, s))
                     ;   // dead: lies where they fell
-                else if (CarStep(it->first, r, s, before, now))
+                else if (s.owner)
+                {
+                    // In another player's vehicle (or ours): seated in it here, the vehicle moves them.
+                    const Entity carHere = s.owner == g_myId ? g_myLastCar
+                                         : g_remotes.count(s.owner) ? g_remotes[s.owner].car : Entity{};
+                    if (carHere.valid() && !SameEntity(r.seatedIn, carHere) && N(SET_PED_INTO_VEHICLE))
+                    {
+                        invokeVoid(N(SET_PED_INTO_VEHICLE), r.ped, carHere, 0);   // the front passenger seat
+                        r.seatedIn = carHere;
+                        Log("VI-MP: %s rides with player %d", r.name.c_str(), s.owner);
+                    }
+                    else if (!carHere.valid())
+                        Place(r.ped, s);
+                }
+                else if ((r.seatedIn = Entity{}, CarStep(it->first, r, s, before, now)))
                     ;   // driving: the vehicle is placed, the copy sits in it
                 else if (!g_set.walk || !N(TASK_GO_STRAIGHT_TO_COORD) || s.speed > kFast)
                     Place(r.ped, s);   // gliding: faster than running (a vehicle) or motion=glide
@@ -1268,8 +1552,6 @@ namespace
     // seat; then placed with their position, heading and velocity every frame. True while they drive.
     // Vehicles the others got out of: they stay in the world, stopped where they were left, until
     // /clear (around this player) or the player gets back into one of the same model close by.
-    struct Parked { Entity car; UINT64 model; };
-    std::vector<Parked> g_parked;
 
     void Park(Remote& r)
     {
@@ -1322,6 +1604,34 @@ namespace
 
     // The vehicles of a model within the radius (the item set the game fills), at most max. -1 when
     // the game's code faulted (the search is then not used again).
+    // Every entity of a kind (1 peds, 2 vehicles) within the radius; -1 when the game's code faulted.
+    int EntitiesNearGuarded(float x, float y, float z, float radius, int type, Entity* out, int max)
+    {
+        __try
+        {
+            const UINT64 set = invoke<UINT64>(N(CREATE_ITEMSET), true);
+            if (!set)
+                return -1;
+            invoke<int>(N(GET_ENTITIES_NEAR_POINT), Vector3{ x, y, z, 0 }, radius, set, type);
+            const int size = invoke<int>(N(GET_ITEMSET_SIZE), set);
+            int n = 0;
+            for (int i = 0; i < size && i < 512 && n < max; ++i)
+            {
+                const UINT64 item = invoke<UINT64>(N(GET_INDEXED_ITEM_IN_ITEMSET), i, set);
+                const Entity v = invoke<Entity>(N(type == 1 ? GET_PED_FROM_INDEXED_ITEM : GET_VEHICLE_FROM_INDEXED_ITEM), item);
+                if (v.valid())
+                    out[n++] = v;
+            }
+            if (N(DESTROY_ITEMSET))
+                invokeVoid(N(DESTROY_ITEMSET), set);
+            return n;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return -1;
+        }
+    }
+
     int VehiclesNearGuarded(float x, float y, float z, float radius, UINT64 model, Entity* out, int max)
     {
         __try
@@ -1540,6 +1850,8 @@ int ClearParked(const Vector3& p, float radius);
         // The player is in the world (a ped placed for 2 s): VI-SP's loading screen (the server's
         // picture, kept over the game's own loading) goes when this event is set.
         HANDLE inWorld = CreateEventW(nullptr, TRUE, FALSE, L"Local\\VI-MP.InWorld");
+        ULONGLONG worldAt = 0;
+        bool coverGone = false;
         ULONGLONG placedSince = 0;
         bool worldSaid = false;
         for (;;)
@@ -1576,13 +1888,21 @@ int ClearParked(const Vector3& p, float radius);
                     if (ready && placedSince && now >= placedSince && now - placedSince >= 2000 && (!world.spawn || moved || !online))
                     {
                         worldSaid = true;
-                        if (inWorld)
-                            SetEvent(inWorld);
-                        Log("VI-MP: in the world (x %.1f y %.1f z %.1f), the loading screen goes", p.x, p.y, p.z);
+                        worldAt = now;
+                        Log("VI-MP: in the world (x %.1f y %.1f z %.1f), the character next", p.x, p.y, p.z);
                     }
                 }
                 if (online && worldSaid)
                     OwnModel(ped, p, N(GET_ENTITY_HEADING) ? invoke<float>(N(GET_ENTITY_HEADING), ped) : 0.0f, now);
+                // The loading screen goes once the player is the server's character (or it could not be
+                // done: 20 s at most), so the story character is never seen.
+                if (worldSaid && !coverGone && (g_ownModelDone || !online || now - worldAt > 20000))
+                {
+                    coverGone = true;
+                    if (inWorld)
+                        SetEvent(inWorld);
+                    Log("VI-MP: the loading screen goes");
+                }
                 // In a vehicle: the vehicle's model, position and heading are what the others copy.
                 UINT64 carModel = 0;
                 Entity car{};
@@ -1597,6 +1917,8 @@ int ClearParked(const Vector3& p, float radius);
                     }
                 }
                 g_myCar = car;
+                if (car.valid())
+                    g_myLastCar = car;
                 const Entity facing = car.valid() ? car : ped;
                 const float heading = N(GET_ENTITY_HEADING) ? invoke<float>(N(GET_ENTITY_HEADING), facing) : 0.0f;
                 // Speed from the last two positions (no GET_ENTITY_SPEED hash yet).
@@ -1610,7 +1932,15 @@ int ClearParked(const Vector3& p, float radius);
                 lastAt = now;
                 const int myHealth = online ? LocalFight(ped, now) : 1;
                 std::lock_guard<std::mutex> l(g_lock);
-                g_local = { true, p.x, p.y, p.z, heading, speed, g_local.seq + 1, carModel, myHealth };
+                // Sent only once in the world (loading screen gone): before, the player is still being
+                // placed (the others saw them across the map, then falling under it).
+                // In another player's vehicle (their copy here): whose, so their game seats our copy in it.
+                int owner = 0;
+                if (car.valid())
+                    for (const auto& [oid, o] : g_remotes)
+                        if (SameEntity(o.car, car))
+                            owner = oid;
+                g_local = { coverGone || !online, p.x, p.y, p.z, heading, speed, g_local.seq + 1, owner ? 0 : carModel, myHealth, owner };
             }
             if (online)
             {
