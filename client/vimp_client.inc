@@ -2248,6 +2248,9 @@
     }
 
     // Under the profile: the achievements as tiles, unlocked ones in colour, the others with their progress.
+    // More than fits (a small window): they scroll (wheel), with a scroll bar.
+    int g_achScroll = 0, g_achMax = 0;
+    RECT g_achArea{};
     void PaintAchievements(HDC dc, int top)
     {
         const std::vector<Achievement> list = Achievements();
@@ -2258,14 +2261,28 @@
         Label(dc, T(L"Achievements", L"Succès"), RECT{ g_serverList.left + 24, top + 12, g_serverList.right - 24, top + 32 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE, kSoftPink);
         Label(dc, std::to_wstring(unlocked) + L" / " + std::to_wstring(list.size()), RECT{ g_serverList.left + 24, top + 12, g_serverList.right - 24, top + 32 },
               DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        const int cols = 3, gap = 12, left = g_serverList.left + 20, width = g_serverList.right - 20 - left;
+        const int cols = 3, gap = 12, left = g_serverList.left + 20, width = g_serverList.right - 34 - left;
         const int w = (width - gap * (cols - 1)) / cols, h = 64;
+        g_achArea = RECT{ g_serverList.left + 10, top + 40, g_serverList.right - 10, g_serverList.bottom - 10 };
+        const int rowsTotal = (static_cast<int>(list.size()) + cols - 1) / cols;
+        g_achMax = std::max(0, rowsTotal * (h + gap) - gap - static_cast<int>(g_achArea.bottom - g_achArea.top - 4));
+        g_achScroll = std::clamp(g_achScroll, 0, g_achMax);
+        if (g_achMax > 0)
+        {
+            const RECT track{ g_serverList.right - 18, g_achArea.top, g_serverList.right - 14, g_achArea.bottom };
+            FillBox(dc, track, 0, kWhite, 22);
+            const int th = track.bottom - track.top, view = g_achArea.bottom - g_achArea.top;
+            const int hh = std::max(30, th * view / (view + g_achMax)), y = track.top + (th - hh) * g_achScroll / g_achMax;
+            FillBox(dc, RECT{ track.left, y, track.right, y + hh }, 0, kWhite, 120);
+        }
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, g_achArea.left, g_achArea.top, g_achArea.right, g_achArea.bottom);
         for (std::size_t i = 0; i < list.size(); ++i)
         {
             const Achievement& a = list[i];
-            const int x = left + static_cast<int>(i % cols) * (w + gap), y = top + 44 + static_cast<int>(i / cols) * (h + gap);
-            if (y + h > g_serverList.bottom - 10)
-                break;
+            const int x = left + static_cast<int>(i % cols) * (w + gap), y = top + 44 - g_achScroll + static_cast<int>(i / cols) * (h + gap);
+            if (y > g_achArea.bottom || y + h < g_achArea.top)
+                continue;
             const RECT r{ x, y, x + w, y + h };
             const bool done = a.have >= a.need;
             if (done)
@@ -2287,6 +2304,7 @@
             }
             PlainText(dc, sub, RECT{ r.left + 48, r.top + 32, r.right - 10, r.bottom - 8 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, done ? kWhite : kMuted);
         }
+        RestoreDC(dc, saved);
     }
 
     void PaintAccount(HDC dc)
@@ -2355,8 +2373,7 @@
         RECT discordNote{ g_side.left + 20, ry + 6, g_side.right - 20, g_side.bottom - 14 };
         SelectObject(dc, g_font.normal);
         SetTextColor(dc, kMuted);
-        DrawTextW(dc, T(L"Your Discord account (sign-in): it cannot be changed here. Streamer mode (Settings) hides it.",
-                        L"Votre compte Discord (connexion) : il ne se modifie pas ici. Le mode streamer (Paramètres) le masque."),
+        DrawTextW(dc, T(L"From your Discord sign-in: not editable here.", L"Vient de votre connexion Discord : non modifiable ici."),
                   -1, &discordNote, DT_LEFT | DT_WORDBREAK);
     }
 

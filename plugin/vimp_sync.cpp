@@ -111,6 +111,28 @@ namespace
         { "_GET_RADAR_BLIPS_BY_CATEGORY",         0x85C1827BF34DD7A0ull, 0 },   // (8 arrays: categories 0-6, 12)
         { "DOES_BLIP_EXIST",                      0xBF7F4C4E327D05E8ull, 0 },   // (i32) -> bool
         { "SET_BLIP_SCALE",                       0x84D05DA82C78BBE9ull, 0 },   // (i32, float) -> bool
+        { "IS_ENTITY_A_MISSION_ENTITY",           0xB24B442EEC7E6F09ull, 0 },   // (Entity) -> bool
+        { "_RESET_GAMEPLAY_CAM_HEADING_AND_PITCH", 0x95941094E5DD8264ull, 0 },  // () : the camera behind the player
+        // No traffic at all (VISE's 1.0.2.1 population notes, MIT): the per-frame multipliers alone are capped
+        // by persistent caps, and the game keeps filling the roads; these set the caps and sweep.
+        { "_SET_VEHICLE_DENSITY_MULTIPLIER_CAP",  0x5500241FDEFFE663ull, 0 },   // (float): random and parked caps
+        { "_SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_CAP", 0xE0650B81A99AC517ull, 0 },   // (float)
+        { "_SET_VEHICLE_DENSITY_MULTIPLIER_ON_ROADS_THIS_FRAME", 0x48E24B3273B0167Dull, 0 },   // (float)
+        { "SET_VEHICLE_POPULATION_BUDGET",        0x9A7EE6A1D6661AD0ull, 0 },   // (int 0..2)
+        { "_CLEAR_AMBIENT_VEHICLE_POPULATION",    0xDDC1721536129101ull, 0 },   // () : the game's own sweep
+        { "_SET_WANDERING_PED_DENSITY_MULTIPLIER_THIS_FRAME", 0x1DF591DA54F2AAC0ull, 0 },   // (float)
+        { "_SET_MAX_AMBIENT_PED_DENSITY_MULTIPLIER", 0x370CEFE995818886ull, 0 },   // (float 0..1)
+        { "SET_CREATE_RANDOM_COPS",               0xFDB2AC92EFD1974Dull, 0 },   // (bool)
+        { "SET_RANDOM_TRAINS",                    0x817D5675EEA93911ull, 0 },   // (bool)
+        { "SET_RANDOM_BOATS",                     0xB1C924780BB2BB92ull, 0 },   // (bool)
+        { "DISABLE_VEHICLE_DISTANTLIGHTS",        0x2E0E737BE23808C2ull, 0 },   // (bool): the far-away traffic lights
+        // Stop the population where it is made, not after (VISE's index, MIT; GTA V's own signatures):
+        { "_INSERT_POP_MULTIPLIER_SPHERE",        0x2E89A454BD6A8373ull, 0 },   // (Vector3, radius, ped mult, vehicle mult, bool, bool) -> int
+        { "SET_ALL_VEHICLE_GENERATORS_ACTIVE_IN_AREA", 0x62AF3F33444ECB04ull, 0 },   // (Vector3 min, Vector3 max, bool, bool)
+        { "_SET_WANTED_SUPPRESSED",               0xBD98CF676638B3A1ull, 0 },   // (bool): the law's flag, no police response
+        { "DELETE_VEHICLE",                       0x73B58F071DF56F62ull, 0 },   // (pointer to the 16-byte handle)
+        { "FREEZE_ENTITY_POSITION",               0x294E68AB82610485ull, 0 },   // (Entity, bool)
+        { "SET_ENTITY_COLLISION",                 0xF6BAC47309907DF6ull, 0 },   // (Entity, bool, bool)
     };
     enum NativeId { PLAYER_PED_ID, GET_ENTITY_COORDS, GET_ENTITY_HEADING, GET_ENTITY_HEALTH, GET_ENTITY_MODEL, REQUEST_MODEL,
                     HAS_MODEL_LOADED, VI_CREATE_PED_ASYNC, DOES_ENTITY_EXIST, DELETE_ENTITY, SET_ENTITY_COORDS_NO_OFFSET,
@@ -122,9 +144,13 @@ namespace
                     TERMINATE_THREAD, SET_ENTITY_HEALTH, GET_ENTITY_MAX_HEALTH, IS_ENTITY_DEAD, RESURRECT_PED, SET_PED_MONEY, HAS_DAMAGED_BY, CLEAR_LAST_DAMAGE,
                     CREATE_ITEMSET, DESTROY_ITEMSET, GET_ITEMSET_SIZE, GET_INDEXED_ITEM_IN_ITEMSET, GET_ENTITIES_NEAR_POINT,
                     GET_VEHICLE_FROM_INDEXED_ITEM, CHANGE_PLAYER_TO_PED, GET_PED_FROM_INDEXED_ITEM,
-                    GET_ENTITY_POPULATION_TYPE, GET_RADAR_BLIPS, DOES_BLIP_EXIST, SET_BLIP_SCALE, kNatives };
+                    GET_ENTITY_POPULATION_TYPE, GET_RADAR_BLIPS, DOES_BLIP_EXIST, SET_BLIP_SCALE, IS_MISSION_ENTITY, RESET_CAM,
+                    VEH_DENSITY_CAP, PARKED_DENSITY_CAP, VEH_DENSITY_ON_ROADS, VEH_POP_BUDGET, CLEAR_AMBIENT_VEHICLES,
+                    WANDERING_PED_DENSITY, MAX_AMBIENT_PED_DENSITY, SET_CREATE_RANDOM_COPS, SET_RANDOM_TRAINS, SET_RANDOM_BOATS,
+                    DISABLE_DISTANT_LIGHTS, INSERT_POP_SPHERE, GENERATORS_IN_AREA, WANTED_SUPPRESSED, DELETE_VEHICLE, FREEZE_ENTITY, SET_ENTITY_COLLISION, kNatives };
     static_assert(sizeof(g_nat) / sizeof(g_nat[0]) == kNatives, "one hash per NativeId");
 
+    bool g_defaultOutfitRefused = false;   // the model's default outfit refused once: the random look
     UINT64 N(NativeId id) { return g_nat[id].hash; }
 
     // The hash of each native: natives.ini first, else ours, kept only if this game's table has it.
@@ -937,12 +963,16 @@ namespace
         nativePush64(r.model);
         nativePush(Vector3{ s.x, s.y, s.z + 0.2f, 0 });
         nativePush(s.heading);
-        nativePush64(1);
+        // The outfit: the model's default one (variant flag 0, outfit 0, 0: VISE's ped-spawning notes), so
+        // the character looks the same for everyone, every time. The title's own cells (variant 1, outfit
+        // 0, -15793149) gave a random everyday look per spawn; kept as the fallback if the game refuses.
+        const bool fixedLook = !g_defaultOutfitRefused;
+        nativePush64(fixedLook ? 0 : 1);
         nativePush64(0);
         nativePush64(1);
         nativePush64(0);
         nativePush64(0);
-        nativePush64(static_cast<UINT32>(-15793149));
+        nativePush64(fixedLook ? 0 : static_cast<UINT32>(-15793149));
         nativePush64(1);
         nativePush64(0);
         nativePush64(0);
@@ -951,6 +981,13 @@ namespace
         if (task < 0x10000 || !Readable(task, 0x40))
         {
             Log("VI-MP: the game refused to make %s's ped (task %llx), trying again in 10 s", r.name.c_str(), task);
+            if (fixedLook)
+            {
+                g_defaultOutfitRefused = true;
+                Log("VI-MP: the default outfit was refused, back to the game's own (random) look");
+                r.retryAt = now + 1000;
+                return;
+            }
             r.retryAt = now + 10000;
             return;
         }
@@ -1103,6 +1140,9 @@ namespace
                 invokeVoid(N(SET_ENTITY_VISIBLE), ped, false);
             if (N(SET_ENTITY_INVINCIBLE))
                 invokeVoid(N(SET_ENTITY_INVINCIBLE), made, false);
+            // The camera put behind the new character (it stayed where the old one looked until the player moved).
+            if (N(RESET_CAM))
+                invokeVoid(N(RESET_CAM));
         }
         else
             DeletePed(made);
@@ -1195,7 +1235,13 @@ namespace
             {
                 wasDead = false;
                 if (w.spawn)
+                {
                     invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), ped, Vector3{ w.x, w.y, w.z, 0 }, false, false, 0, -1.0f);
+                    if (N(SET_ENTITY_HEADING))
+                        invokeVoid(N(SET_ENTITY_HEADING), ped, w.heading);
+                    if (N(RESET_CAM))
+                        invokeVoid(N(RESET_CAM));
+                }
                 Log("VI-MP: alive again, put at the server's arrival point");
             }
             return hp > 0 ? hp : 1;
@@ -1263,22 +1309,70 @@ namespace
     }
 
     int EntitiesNearGuarded(float x, float y, float z, float radius, int type, Entity* out, int max);
+    bool StopPopulationGuarded(bool sphere, int* sphereId);
 
     // ambient_peds = off: the game's own passers-by and traffic, parked cars included, removed around the
     // player twice a second (the densities at 0 do not stop all of them: they came back as the player
     // moved). Never the player, the others' copies, their vehicles or a vehicle someone sits in. Which
     // population types the game uses is logged once in a while (to tune it).
+    std::vector<Entity> g_hiddenAmbient;   // the game's own that DELETE_ENTITY would not take, hidden instead
+
+    void HideAmbient(const Entity& e, bool sink)
+    {
+        if (N(SET_ENTITY_VISIBLE))
+            invokeVoid(N(SET_ENTITY_VISIBLE), e, false);
+        if (N(SET_ENTITY_VISIBLE_REAL))
+            invokeVoid(N(SET_ENTITY_VISIBLE_REAL), e, false, false);
+        if (N(SET_ENTITY_COLLISION))
+            invokeVoid(N(SET_ENTITY_COLLISION), e, false, false);
+        if (sink)
+        {
+            const Vector3 c = invoke<Vector3>(N(GET_ENTITY_COORDS), e, false);
+            invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), e, Vector3{ c.x, c.y, c.z - 500.0f, 0 }, false, false, 0, -1.0f);
+        }
+        if (N(FREEZE_ENTITY))
+            invokeVoid(N(FREEZE_ENTITY), e, true);
+    }
+
+    // The hidden ones, every 2 s: gone ones dropped, the rest hidden again (and sunk again if back above).
+    void KeepHidden(ULONGLONG now, float playerZ)
+    {
+        static ULONGLONG next = 0;
+        if (now < next)
+            return;
+        next = now + 2000;
+        g_hiddenAmbient.erase(std::remove_if(g_hiddenAmbient.begin(), g_hiddenAmbient.end(), [](const Entity& e) { return !Exists(e); }),
+                              g_hiddenAmbient.end());
+        for (const Entity& e : g_hiddenAmbient)
+        {
+            const Vector3 c = invoke<Vector3>(N(GET_ENTITY_COORDS), e, false);
+            HideAmbient(e, c.z > playerZ - 200.0f);
+        }
+    }
+
     void ClearAmbient(ULONGLONG now)
     {
         static ULONGLONG next = 0, nextLog = 0;
         static bool broken = false;
         if (broken || now < next || !N(CREATE_ITEMSET) || !N(GET_ENTITIES_NEAR_POINT) || !N(GET_ENTITY_POPULATION_TYPE) || !N(PLAYER_PED_ID))
             return;
-        next = now + 500;
+        // Not before the player is settled as the server's character, plus 5 s: removing the game's
+        // entities in the same frame as the arrival crashed the game (54 at once).
+        static ULONGLONG settledAt = 0;
+        if (!g_ownModelDone)
+            return;
+        if (!settledAt)
+            settledAt = now;
+        if (now - settledAt < 5000)
+            return;
+        next = now + 150;
+        int budget = 16;   // a few per pass, never a wave; passes every 150 ms (500 ms with 8 could not keep up:
+                           // the game's traffic is population type 6, which its density settings do not stop)
         const Entity me = invoke<Entity>(N(PLAYER_PED_ID));
         if (!me.valid())
             return;
         const Vector3 p = invoke<Vector3>(N(GET_ENTITY_COORDS), me, false);
+        KeepHidden(now, p.z);
         std::vector<Entity> keep{ me, g_myCar, g_myLastCar };
         keep.insert(keep.end(), g_keepEntities.begin(), g_keepEntities.end());
         g_adminSpawns.erase(std::remove_if(g_adminSpawns.begin(), g_adminSpawns.end(), [&](const AdminSpawn& a) { return now - a.at > 15000; }),
@@ -1293,11 +1387,12 @@ namespace
             for (const Parked& pk : g_parked)
                 keep.push_back(pk.car);
         }
-        int byType[16]{}, removed = 0;
+        int byType[16]{}, removed = 0, hiddenNow = 0;
         for (int type : { 2, 1 })
         {
-            Entity found[160]{};
-            const int n = EntitiesNearGuarded(p.x, p.y, p.z, 200.0f, type, found, 160);
+            static Entity found[256];
+            memset(found, 0, sizeof(found));
+            const int n = EntitiesNearGuarded(p.x, p.y, p.z, 350.0f, type, found, 256);
             if (n < 0)
             {
                 broken = true;
@@ -1308,6 +1403,8 @@ namespace
             {
                 bool known = false;
                 for (const Entity& k : keep)
+                    known = known || SameEntity(k, found[i]);
+                for (const Entity& k : g_hiddenAmbient)
                     known = known || SameEntity(k, found[i]);
                 if (known)
                     continue;
@@ -1327,19 +1424,59 @@ namespace
                 const int pop = invoke<int>(N(GET_ENTITY_POPULATION_TYPE), found[i]);
                 ++byType[pop >= 0 && pop < 16 ? pop : 15];
                 // Everything of the game's own: passers-by, scenario peds, traffic, parked cars, police
-                // (only the players, their vehicles and admin vehicles stay).
+                // (only the players, their vehicles and admin vehicles stay). Never a script's own entity
+                // (a mission entity: the game's scripts hold it), a few per pass.
+                if (N(IS_MISSION_ENTITY) && invoke<bool>(N(IS_MISSION_ENTITY), found[i]))
+                    continue;
+                // Never a ped near the player: this player's own peds stand there (the server's character, the
+                // hidden story character), whatever handle the game gives them back (the player vanished
+                // when one went).
+                if (type == 1)
                 {
+                    const Vector3 c = invoke<Vector3>(N(GET_ENTITY_COORDS), found[i], false);
+                    if ((c.x - p.x) * (c.x - p.x) + (c.y - p.y) * (c.y - p.y) + (c.z - p.z) * (c.z - p.z) < 100.0f)
+                        continue;
+                }
+                if (budget-- > 0)
+                {
+                    // The game deletes only what a script owns: taken first as this script's entity. The 2,704
+                    // "removed" in 30 s with as many still around showed DELETE_ENTITY alone did nothing.
                     Entity e = found[i];
-                    DeletePed(e);   // DELETE_ENTITY: any entity
-                    ++removed;
+                    if (N(SET_ENTITY_AS_MISSION_ENTITY))
+                        invokeVoid(N(SET_ENTITY_AS_MISSION_ENTITY), e, true, true);
+                    if (type == 2 && N(DELETE_VEHICLE))
+                    {
+                        alignas(16) UINT64 handle[2] = { e.type, e.id };
+                        invokeVoid(N(DELETE_VEHICLE), reinterpret_cast<UINT64>(handle));
+                    }
+                    if (Exists(found[i]))
+                        DeletePed(e);   // DELETE_ENTITY: any entity
+                    if (!Exists(found[i]))
+                        ++removed;
+                    else
+                    {
+                        // Still there: hidden, frozen and put under the map; looked after below (the game moved
+                        // some back into view: police cars were still seen).
+                        HideAmbient(found[i], true);
+                        g_hiddenAmbient.push_back(found[i]);
+                        if (g_hiddenAmbient.size() > 4096)
+                            g_hiddenAmbient.erase(g_hiddenAmbient.begin(), g_hiddenAmbient.begin() + 1024);
+                        ++hiddenNow;
+                    }
                 }
             }
         }
+        static int removedTotal = 0, hiddenTotal = 0;
+        removedTotal += removed;
+        hiddenTotal += hiddenNow;
         if (now >= nextLog)
         {
             nextLog = now + 30000;
-            Log("VI-MP: world: %d of the game's own removed near the player (population types 0..7: %d %d %d %d %d %d %d %d)", removed,
+            Log("VI-MP: world: %d of the game's own removed near the player in 30 s, %d hidden (could not be removed), %d still around (population types 0..7: %d %d %d %d %d %d %d %d)",
+                removedTotal, hiddenTotal, byType[0] + byType[1] + byType[2] + byType[3] + byType[4] + byType[5] + byType[6] + byType[7],
                 byType[0], byType[1], byType[2], byType[3], byType[4], byType[5], byType[6], byType[7]);
+            removedTotal = 0;
+            hiddenTotal = 0;
         }
     }
 
@@ -1382,7 +1519,7 @@ namespace
         }
     }
 
-    void HideBlips(ULONGLONG now)
+    [[maybe_unused]] void HideBlips(ULONGLONG now)
     {
         static ULONGLONG next = 0, nextLog = 0;
         static bool broken = false;
@@ -1422,6 +1559,54 @@ namespace
                     invokeVoid(N(id), 0.0f);
             if (N(SET_SCENARIO_PED_DENSITY))
                 invokeVoid(N(SET_SCENARIO_PED_DENSITY), 0.0f, 0.0f);
+            for (NativeId id : { VEH_DENSITY_ON_ROADS, WANDERING_PED_DENSITY })
+                if (N(id))
+                    invokeVoid(N(id), 0.0f);
+            // Once a second: the persistent caps (the per-frame multipliers are read under them), no cops,
+            // trains or boats, no far-away traffic; every 5 s, once the player is settled, the game's own
+            // sweep of the traffic (what the removal below cannot keep up with).
+            static ULONGLONG nextCaps = 0, nextSweepCars = 0;
+            if (now >= nextCaps)
+            {
+                nextCaps = now + 1000;
+                for (NativeId id : { VEH_DENSITY_CAP, PARKED_DENSITY_CAP, MAX_AMBIENT_PED_DENSITY })
+                    if (N(id))
+                        invokeVoid(N(id), 0.0f);
+                if (N(VEH_POP_BUDGET))
+                    invokeVoid(N(VEH_POP_BUDGET), 0);
+                for (NativeId id : { SET_CREATE_RANDOM_COPS, SET_RANDOM_TRAINS, SET_RANDOM_BOATS })
+                    if (N(id))
+                        invokeVoid(N(id), false);
+                if (N(DISABLE_DISTANT_LIGHTS))
+                    invokeVoid(N(DISABLE_DISTANT_LIGHTS), true);
+                if (N(WANTED_SUPPRESSED))
+                    invokeVoid(N(WANTED_SUPPRESSED), true);
+                static bool popBroken = false, sphereDone = false;
+                static int sphereId = -1;
+                if (!popBroken && g_ownModelDone)
+                {
+                    if (!StopPopulationGuarded(!sphereDone, &sphereId))
+                    {
+                        popBroken = true;
+                        Log("VI-MP: world: stopping the population faulted, off until restart");
+                    }
+                    else if (!sphereDone)
+                    {
+                        sphereDone = true;
+                        Log("VI-MP: world: population stopped on the whole map (sphere %d, vehicle generators off)", sphereId);
+                    }
+                }
+            }
+            if (g_ownModelDone && now >= nextSweepCars && N(CLEAR_AMBIENT_VEHICLES))
+            {
+                if (!nextSweepCars)
+                    nextSweepCars = now + 5000;   // not in the arrival's frame
+                else
+                {
+                    nextSweepCars = now + 5000;
+                    invokeVoid(N(CLEAR_AMBIENT_VEHICLES));
+                }
+            }
             ClearAmbient(now);
         }
         static ULONGLONG nextSweep = 0;
@@ -1435,7 +1620,8 @@ namespace
                 invokeVoid(N(SET_MISSION_FLAG), true);
             if (N(SET_MAX_WANTED_LEVEL))
                 invokeVoid(N(SET_MAX_WANTED_LEVEL), 0);
-            HideBlips(now);
+            // HideBlips(now): off. The game crashed right after the first pass (the radar's lists are not
+            // laid out as read); kept for when their layout is known.
             // No money in multiplayer: the player carries none.
             if (N(SET_PED_MONEY) && N(PLAYER_PED_ID))
                 invokeVoid(N(SET_PED_MONEY), invoke<Entity>(N(PLAYER_PED_ID)), 0);
@@ -1605,6 +1791,25 @@ namespace
     // The vehicles of a model within the radius (the item set the game fills), at most max. -1 when
     // the game's code faulted (the search is then not used again).
     // Every entity of a kind (1 peds, 2 vehicles) within the radius; -1 when the game's code faulted.
+    // The whole map: a population sphere at 0 for passers-by and traffic (once), and the vehicle generators
+    // (parked cars, the ones placed along the streets) switched off. Under a guard: both are GTA V's
+    // signatures, not checked against this build.
+    bool StopPopulationGuarded(bool sphere, int* sphereId)
+    {
+        __try
+        {
+            if (sphere && N(INSERT_POP_SPHERE))
+                *sphereId = invoke<int>(N(INSERT_POP_SPHERE), Vector3{ 0, 0, 0, 0 }, 30000.0f, 0.0f, 0.0f, false, false);
+            if (N(GENERATORS_IN_AREA))
+                invokeVoid(N(GENERATORS_IN_AREA), Vector3{ -30000, -30000, -2000, 0 }, Vector3{ 30000, 30000, 5000, 0 }, false, false);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
     int EntitiesNearGuarded(float x, float y, float z, float radius, int type, Entity* out, int max)
     {
         __try
