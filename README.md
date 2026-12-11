@@ -14,6 +14,7 @@ Multiplayer for [VI-AIO](https://github.com/elaaabozak/VI-AIO) (*in testing*). S
 <img width="2559" height="1439" alt="Screenshot 2026-12-11 110043" src="https://github.com/user-attachments/assets/c10b69a5-b010-49fc-a8bf-9883a37fbc7c" />
 <img width="2559" height="1439" alt="Screenshot 2026-12-11 110039" src="https://github.com/user-attachments/assets/0287cde6-972f-4177-a93f-2deffb0629a3" />
 <img width="2559" height="1439" alt="Screenshot 2026-12-11 110028" src="https://github.com/user-attachments/assets/eaf8c722-83f6-4605-a543-7ed46bc097b0" />
+<img width="1203" height="710" alt="Screenshot 2026-12-11 122331" src="https://github.com/user-attachments/assets/734444f6-38b3-4304-9e2c-303d135c5f2a" />
 
 
 ## English
