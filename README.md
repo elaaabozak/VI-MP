@@ -2,27 +2,72 @@
 
 **Unofficial fan project. Not affiliated with, endorsed by or connected to Rockstar Games or Take-Two Interactive.** No game files here.
 
-Multiplayer for [VI-SP](https://github.com/elaaabozak/VI-SP) (*in development*). Source code only: downloads and releases are on the VI-SP repository. Discord: https://discord.gg/RwxdJ8BHn7
+Multiplayer for [VI-AIO](https://github.com/elaaabozak/VI-AIO) (*in testing*). Source code only: downloads and releases are on the VI-AIO repository.
+
+[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/RwxdJ8BHn7)
 
 [English](#english) · [Français](#français)
 
 ## English
 
-- `server/` — the dedicated server, `Launch Server.exe`: TCP port 30120, player list, chat, password, listed or hidden. On first run it asks a few questions (name, players, password, port...) and writes `server.cfg` next to it (see `server/server.cfg.example`). Resources go in `resources\` with `ensure <name>` lines. Players are identified by Discord (no secret, no bot: each server asks Discord itself); `bans.txt` and the console's `ban` keep banned players out. Public servers show in the master server list (`docs/discord-and-server-list.md`).
-- `client/` — the VI-MP client (server browser, lobby with players and chat, join `password@ip:port`, host, Discord login). It is part of the VI Launcher program and is built by the VI-SP repository, which includes this repository as `vi-mp/`.
+### What's in here
+| Folder | What it is |
+|---|---|
+| `server/` | The server, `Launch Server.exe`: TCP port 30120, players, chat, password, public or hidden, Lua resources, bans (Discord account, IP, PC), the public server list (`master = 1`). |
+| `server/dedicated/` | What a dedicated machine needs (`Start Server.bat`, README): runs on any 64-bit Windows PC or Windows Server, no game needed. |
+| `client/` | VI-MP's menus (Home, Profile, Servers, Friends, Settings), server browser, Discord sign-in, friends and join, server loading screens. Built into the VI-AIO launcher. |
+| `plugin/` | `VI-MP.asi`, VI-MP in the game: players, vehicles, fights, world rules, admin tools (F1 / F2). |
+| `shvi/` | The ScriptHookVI build VI-MP loads in the game. |
 
-Build the server alone: Visual Studio 2022, then `cmake -S . -B build` and `cmake --build build --config Release`.
+### How it works
+- **Identity**: Discord sign-in in VI-MP; each server asks Discord itself who is playing (no bot, no secret).
+- **Joining**: version check, server loading screen (picture, music, text, download progress), arrival point and character from `server.cfg`.
+- **Sync**: each game sends its player's state (position, heading, speed, vehicle, health); the server relays it (full rate within 400 m, reduced beyond); the other games draw a copy that follows it smoothly.
+- **Vehicles**: a player's vehicle is made in the other games, their copy at the wheel; left vehicles stay parked (`/clear` removes them around you).
+- **Fights**: a hit on a copy goes to the server (`HIT`), which hands it to that player's game (`HURT`): their own game decides; deaths and respawns are seen by everyone.
+- **World rules**: `ambient_peds` (passers-by, traffic) and `story` (missions, police) off by default, so everyone sees the same world; no money in multiplayer.
+- **Safety**: servers never send native code; mods (`.asi`, `.dll`) are solo only.
 
-Not there yet: players seeing each other in the game.
+### Run a server
+Unzip the dedicated server, run `Start Server.bat`, edit `server.cfg` (made at the first start), restart. Open TCP 30120. Console: `help`, `status`, `kick`, `ban`, `unban`, `bans`, `start` / `stop` / `restart <resource>`.
+
+### Build
+The client and the plugin are built by the VI-AIO repository, which includes this one as `vi-mp/`. The server alone: Visual Studio 2022, then `cmake -S . -B build` and `cmake --build build --config Release`.
+
+### Next
+Shared NPCs spawned by the server, vehicle damage and passengers, weapon sync, admin menu drawn in the game, global chat.
 
 ## Français
 
-- `server/` — le serveur dédié, `Launch Server.exe` : port TCP 30120, liste des joueurs, chat, mot de passe, serveur listé ou caché. Au premier lancement il pose quelques questions (nom, joueurs, mot de passe, port...) et écrit `server.cfg` à côté (voir `server/server.cfg.example`). Les ressources vont dans `resources\` avec des lignes `ensure <nom>`. Les joueurs sont identifiés par Discord (pas de secret, pas de bot : chaque serveur demande lui-même à Discord) ; `bans.txt` et la commande `ban` de la console bloquent les joueurs bannis. Les serveurs publics apparaissent dans la liste maître (`docs/discord-and-server-list.md`).
-- `client/` — le client VI-MP (liste des serveurs, salon avec joueurs et chat, rejoindre `motdepasse@ip:port`, héberger, connexion Discord). Il fait partie du programme VI Launcher et se compile depuis le dépôt VI-SP, qui inclut ce dépôt dans `vi-mp/`.
+### Contenu
+| Dossier | Rôle |
+|---|---|
+| `server/` | Le serveur, `Launch Server.exe` : port TCP 30120, joueurs, chat, mot de passe, public ou caché, ressources Lua, bans (compte Discord, IP, PC), la liste publique des serveurs (`master = 1`). |
+| `server/dedicated/` | Ce qu'il faut pour une machine dédiée (`Start Server.bat`, README) : tourne sur n'importe quel PC Windows 64 bits ou Windows Server, sans le jeu. |
+| `client/` | Les menus VI-MP (Accueil, Profil, Serveurs, Amis, Paramètres), navigateur de serveurs, connexion Discord, amis et rejoindre, écrans de chargement des serveurs. Intégré au launcher VI-AIO. |
+| `plugin/` | `VI-MP.asi`, VI-MP dans le jeu : joueurs, véhicules, combats, règles du monde, outils admin (F1 / F2). |
+| `shvi/` | La version de ScriptHookVI que VI-MP charge dans le jeu. |
 
-Compiler le serveur seul : Visual Studio 2022, puis `cmake -S . -B build` et `cmake --build build --config Release`.
+### Fonctionnement
+- **Identité** : connexion Discord dans VI-MP ; chaque serveur demande lui-même à Discord qui joue (pas de bot, pas de secret).
+- **Rejoindre** : vérification de version, écran de chargement du serveur (image, musique, texte, progression), point d'arrivée et personnage depuis `server.cfg`.
+- **Synchro** : chaque jeu envoie l'état de son joueur (position, direction, vitesse, véhicule, santé) ; le serveur le relaie (pleine vitesse à moins de 400 m, réduite au-delà) ; les autres jeux affichent une copie qui le suit en douceur.
+- **Véhicules** : le véhicule d'un joueur est créé dans les autres jeux, sa copie au volant ; les véhicules laissés restent garés (`/clear` les enlève autour de vous).
+- **Combats** : un tir sur une copie part au serveur (`HIT`), qui le transmet au jeu de ce joueur (`HURT`) : c'est son propre jeu qui décide ; morts et respawns sont vus par tous.
+- **Règles du monde** : `ambient_peds` (passants, trafic) et `story` (missions, police) coupés par défaut, pour que tout le monde voie le même monde ; pas d'argent en multijoueur.
+- **Sécurité** : les serveurs n'envoient jamais de code natif ; les mods (`.asi`, `.dll`) sont réservés au solo.
 
-Pas encore là : les joueurs qui se voient dans le jeu.
+### Lancer un serveur
+Décompressez le serveur dédié, lancez `Start Server.bat`, modifiez `server.cfg` (créé au premier démarrage), relancez. Ouvrez le port TCP 30120. Console : `help`, `status`, `kick`, `ban`, `unban`, `bans`, `start` / `stop` / `restart <ressource>`.
+
+### Compiler
+Le client et le plugin se compilent depuis le dépôt VI-AIO, qui inclut celui-ci dans `vi-mp/`. Le serveur seul : Visual Studio 2022, puis `cmake -S . -B build` et `cmake --build build --config Release`.
+
+### À venir
+PNJ partagés créés par le serveur, dégâts des véhicules et passagers, synchro des armes, menu admin dessiné dans le jeu, chat global.
+
+## Credits / Crédits
+ScriptHookVI (nanoeray, MIT), Lua 5.4 (MIT); native ids from ScriptHookVI, [VINet](https://github.com/Kassiter/VINet) and [VISE](https://github.com/letilav0/VISE) (MIT).
 
 ## License
 
