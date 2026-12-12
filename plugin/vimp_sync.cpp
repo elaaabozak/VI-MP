@@ -161,6 +161,8 @@ namespace
         { "_DESTROY_MOBILE_PHONE_FOR_PED",        0x90BBF18029130F9Dull, 0 },   // (Ped, int 1, 0)
         { "DISABLE_CONTROL_ACTION",               0xF863094301664992ull, 0 },   // (int pad 0, Hash input, bool), each frame
         { "GET_PED_MONEY",                        0x45784518C096EBA4ull, 0 },   // (Ped) -> int
+        // The game's own peds far away (beyond the search below): cleared by area, like the old games' call.
+        { "CLEAR_AREA_OF_PEDS",                   0x13EF4B1E67AE2185ull, 0 },   // (Vector3, float radius, int flags)
     };
     enum NativeId { PLAYER_PED_ID, GET_ENTITY_COORDS, GET_ENTITY_HEADING, GET_ENTITY_HEALTH, GET_ENTITY_MODEL, REQUEST_MODEL,
                     HAS_MODEL_LOADED, VI_CREATE_PED_ASYNC, DOES_ENTITY_EXIST, DELETE_ENTITY, SET_ENTITY_COORDS_NO_OFFSET,
@@ -178,7 +180,7 @@ namespace
                     DISABLE_DISTANT_LIGHTS, INSERT_POP_SPHERE, GENERATORS_IN_AREA, WANTED_SUPPRESSED, DELETE_VEHICLE, FREEZE_ENTITY, SET_ENTITY_COLLISION, SEAT_PED, IS_PED_IN_VEHICLE,
                     SET_ENTITY_ANGULAR_VELOCITY, GET_ENTITY_VELOCITY, GET_ENTITY_ROTATION, SET_ENTITY_ROTATION, IS_PED_JUMPING,
                     SET_POLICE_IGNORE_PLAYER, GET_BLIP_FROM_ENTITY, REMOVE_BLIP, VEHICLE_PED_IS_IN, IS_PED_SITTING_IN_ANY_VEHICLE,
-                    PHONE_STATE, PHONE_TASK, DESTROY_PHONE, DISABLE_CONTROL_ACTION, GET_PED_MONEY, kNatives };
+                    PHONE_STATE, PHONE_TASK, DESTROY_PHONE, DISABLE_CONTROL_ACTION, GET_PED_MONEY, CLEAR_AREA_OF_PEDS, kNatives };
     static_assert(sizeof(g_nat) / sizeof(g_nat[0]) == kNatives, "one hash per NativeId");
 
     bool g_defaultOutfitRefused = false;   // the model's default outfit refused once: the random look
@@ -215,6 +217,7 @@ namespace
         bool carRotation = true;          // vehicle_rotation=0: remote vehicles follow the heading only (no pitch/roll)
         bool hideBlips = true;            // hide_blips=0: the game's map icons are left alone
         bool blockPhone = true;           // block_phone=0: the phone can be used online (its functions crash the game)
+        float clearRadius = 1000.0f;      // clear_radius= (m): how far around the player the game's own peds and cars go
     } g_set;
 
     // --- Clock -------------------------------------------------------------------------------------
@@ -269,6 +272,11 @@ namespace
         if (GetPrivateProfileIntW(L"VI-MP", L"block_phone", -1, ini.c_str()) == -1)
             WritePrivateProfileStringW(L"VI-MP", L"block_phone", L"1", ini.c_str());
         g_set.blockPhone = GetPrivateProfileIntW(L"VI-MP", L"block_phone", 1, ini.c_str()) != 0;
+        if (GetPrivateProfileIntW(L"VI-MP", L"clear_radius", -1, ini.c_str()) == -1)
+            WritePrivateProfileStringW(L"VI-MP", L"clear_radius", L"1000", ini.c_str());
+        g_set.clearRadius = static_cast<float>(GetPrivateProfileIntW(L"VI-MP", L"clear_radius", 1000, ini.c_str()));
+        if (g_set.clearRadius < 100.0f || g_set.clearRadius > 3000.0f)
+            g_set.clearRadius = 1000.0f;
         g_set.drawPeds = GetPrivateProfileIntW(L"VI-MP", L"draw_peds", 1, ini.c_str()) != 0;
         g_set.delayMs = static_cast<int>(GetPrivateProfileIntW(L"VI-MP", L"interp_delay_ms", 200, ini.c_str()));
         if (g_set.delayMs < 0 || g_set.delayMs > 1000)
@@ -1577,6 +1585,7 @@ namespace
 
     int EntitiesNearGuarded(float x, float y, float z, float radius, int type, Entity* out, int max);
     bool StopPopulationGuarded(bool sphere, int* sphereId);
+    bool ClearAreaOfPedsGuarded(float x, float y, float z, float radius);
 
     // ambient_peds = off: the game's own passers-by and traffic, parked cars included, removed around the
     // player twice a second (the densities at 0 do not stop all of them: they came back as the player
@@ -1643,6 +1652,24 @@ namespace
             return;
         const Vector3 p = invoke<Vector3>(N(GET_ENTITY_COORDS), me, false);
         KeepHidden(now, p.z);
+        // Every 3 s, the game's own peds cleared by area, far beyond the search (players' copies are mission
+        // entities: not touched). Under a guard: a fault turns it off.
+        static ULONGLONG nextArea = 0;
+        static bool areaBroken = false, areaLogged = false;
+        if (!areaBroken && N(CLEAR_AREA_OF_PEDS) && now >= nextArea)
+        {
+            nextArea = now + 3000;
+            if (!ClearAreaOfPedsGuarded(p.x, p.y, p.z, g_set.clearRadius * 3.0f))
+            {
+                areaBroken = true;
+                Log("VI-MP: world: clearing far peds by area faulted, off until restart");
+            }
+            else if (!areaLogged)
+            {
+                areaLogged = true;
+                Log("VI-MP: world: far peds cleared by area every 3 s (%.0f m)", g_set.clearRadius * 3.0f);
+            }
+        }
         std::vector<Entity> keep{ me, g_myCar, g_myLastCar };
         keep.insert(keep.end(), g_keepEntities.begin(), g_keepEntities.end());
         g_adminSpawns.erase(std::remove_if(g_adminSpawns.begin(), g_adminSpawns.end(), [&](const AdminSpawn& a) { return now - a.at > 15000; }),
@@ -1657,9 +1684,9 @@ namespace
         int byType[16]{}, removed = 0, hiddenNow = 0;
         for (int type : { 2, 1 })
         {
-            static Entity found[256];
+            static Entity found[512];
             memset(found, 0, sizeof(found));
-            const int n = EntitiesNearGuarded(p.x, p.y, p.z, 350.0f, type, found, 256);
+            const int n = EntitiesNearGuarded(p.x, p.y, p.z, g_set.clearRadius, type, found, 512);
             if (n < 0)
             {
                 broken = true;
@@ -2202,6 +2229,19 @@ namespace
                 *sphereId = invoke<int>(N(INSERT_POP_SPHERE), Vector3{ 0, 0, 0, 0 }, 30000.0f, 0.0f, 0.0f, false, false);
             if (N(GENERATORS_IN_AREA))
                 invokeVoid(N(GENERATORS_IN_AREA), Vector3{ -30000, -30000, -2000, 0 }, Vector3{ 30000, 30000, 5000, 0 }, false, false);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool ClearAreaOfPedsGuarded(float x, float y, float z, float radius)
+    {
+        __try
+        {
+            invokeVoid(N(CLEAR_AREA_OF_PEDS), Vector3{ x, y, z, 0 }, radius, 1);
             return true;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
