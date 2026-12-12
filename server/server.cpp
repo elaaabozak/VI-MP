@@ -94,7 +94,7 @@ namespace
         std::string description = "This is a VI-MP Custom Server";
         // Where players arrive (x y z heading in radians; empty: where the game puts them) and the
         // model every player is drawn with (a model's name or its key in hex; empty: the default).
-        std::string spawn = "-6321.68 79.21 8.03 0";
+        std::string spawn = "-2286.18 -675.50 10.08 3.96";   // the default arrival point (since 0.1.1)
         bool ambient = false;        // the game's own passers-by and traffic
         bool story = false;          // the story: missions, their map icons, random events, police
         std::string blockScripts;    // more game scripts every player stops (names, comma separated)
@@ -390,7 +390,7 @@ namespace
             if (k == "name") g_cfg.name = v;
             else if (k == "motd") g_cfg.motd = v;
             else if (k == "description") g_cfg.description = v;
-            else if (k == "spawn") g_cfg.spawn = v;
+            else if (k == "spawn") g_cfg.spawn = v == "-6321.68 79.21 8.03 0" ? std::string("-2286.18 -675.50 10.08 3.96") : v;   // the old default: the new one
             else if (k == "player_model") g_cfg.playerModel = v;
             else if (k == "ambient_peds") g_cfg.ambient = v == "on" || v == "1" || v == "true";
             else if (k == "story") g_cfg.story = v == "on" || v == "1" || v == "true";

@@ -163,6 +163,11 @@ namespace
         { "GET_PED_MONEY",                        0x45784518C096EBA4ull, 0 },   // (Ped) -> int
         // The game's own peds far away (beyond the search below): cleared by area, like the old games' call.
         { "CLEAR_AREA_OF_PEDS",                   0x13EF4B1E67AE2185ull, 0 },   // (Vector3, float radius, int flags)
+        // A whole kind of map icon on or off: the game's scripts call it with (f4c36362, 1) and (dcabf580, 0) (trace).
+        { "_SET_BLIP_TYPE_ENABLED",               0xF2E464A4CC623307ull, 0 },   // (Hash type, bool)
+        // The respawn: the arrival point's ground loaded before the player is let go (fell under the map).
+        { "REQUEST_COLLISION_AT_COORD",           0x9D5FCC36F5C8DF0Eull, 0 },   // (Vector3)
+        { "HAS_COLLISION_LOADED_AROUND_ENTITY",   0xAD4630A3414E9FF6ull, 0 },   // (Entity) -> bool
     };
     enum NativeId { PLAYER_PED_ID, GET_ENTITY_COORDS, GET_ENTITY_HEADING, GET_ENTITY_HEALTH, GET_ENTITY_MODEL, REQUEST_MODEL,
                     HAS_MODEL_LOADED, VI_CREATE_PED_ASYNC, DOES_ENTITY_EXIST, DELETE_ENTITY, SET_ENTITY_COORDS_NO_OFFSET,
@@ -180,7 +185,7 @@ namespace
                     DISABLE_DISTANT_LIGHTS, INSERT_POP_SPHERE, GENERATORS_IN_AREA, WANTED_SUPPRESSED, DELETE_VEHICLE, FREEZE_ENTITY, SET_ENTITY_COLLISION, SEAT_PED, IS_PED_IN_VEHICLE,
                     SET_ENTITY_ANGULAR_VELOCITY, GET_ENTITY_VELOCITY, GET_ENTITY_ROTATION, SET_ENTITY_ROTATION, IS_PED_JUMPING,
                     SET_POLICE_IGNORE_PLAYER, GET_BLIP_FROM_ENTITY, REMOVE_BLIP, VEHICLE_PED_IS_IN, IS_PED_SITTING_IN_ANY_VEHICLE,
-                    PHONE_STATE, PHONE_TASK, DESTROY_PHONE, DISABLE_CONTROL_ACTION, GET_PED_MONEY, CLEAR_AREA_OF_PEDS, kNatives };
+                    PHONE_STATE, PHONE_TASK, DESTROY_PHONE, DISABLE_CONTROL_ACTION, GET_PED_MONEY, CLEAR_AREA_OF_PEDS, SET_BLIP_TYPE_ENABLED, REQUEST_COLLISION, COLLISION_LOADED, kNatives };
     static_assert(sizeof(g_nat) / sizeof(g_nat[0]) == kNatives, "one hash per NativeId");
 
     bool g_defaultOutfitRefused = false;   // the model's default outfit refused once: the random look
@@ -217,6 +222,7 @@ namespace
         bool carRotation = true;          // vehicle_rotation=0: remote vehicles follow the heading only (no pitch/roll)
         bool hideBlips = true;            // hide_blips=0: the game's map icons are left alone
         bool blockPhone = true;           // block_phone=0: the phone can be used online (its functions crash the game)
+        std::vector<UINT32> blipTypesOff;  // blip_types_off= (hex, comma separated): map icon types turned off
         float clearRadius = 1000.0f;      // clear_radius= (m): how far around the player the game's own peds and cars go
     } g_set;
 
@@ -272,6 +278,22 @@ namespace
         if (GetPrivateProfileIntW(L"VI-MP", L"block_phone", -1, ini.c_str()) == -1)
             WritePrivateProfileStringW(L"VI-MP", L"block_phone", L"1", ini.c_str());
         g_set.blockPhone = GetPrivateProfileIntW(L"VI-MP", L"block_phone", 1, ini.c_str()) != 0;
+        wchar_t types[512] = {};
+        if (!GetPrivateProfileStringW(L"VI-MP", L"blip_types_off", L"", types, 512, ini.c_str()))
+        {
+            wcscpy_s(types, L"f4c36362,dcabf580");
+            WritePrivateProfileStringW(L"VI-MP", L"blip_types_off", types, ini.c_str());
+        }
+        for (wchar_t* at = types; *at;)
+        {
+            wchar_t* end = nullptr;
+            const unsigned long v = wcstoul(at, &end, 16);
+            if (end == at)
+                break;
+            if (v)
+                g_set.blipTypesOff.push_back(static_cast<UINT32>(v));
+            at = *end ? end + 1 : end;
+        }
         if (GetPrivateProfileIntW(L"VI-MP", L"clear_radius", -1, ini.c_str()) == -1)
             WritePrivateProfileStringW(L"VI-MP", L"clear_radius", L"1000", ini.c_str());
         g_set.clearRadius = static_cast<float>(GetPrivateProfileIntW(L"VI-MP", L"clear_radius", 1000, ini.c_str()));
@@ -1486,7 +1508,7 @@ namespace
         // The game's respawn goes on after the player is alive (it fades and moves them to its own place a
         // moment later): for 12 s, a player more than 30 m from the arrival point is put back there (every
         // 0.5 s, 8 times at most). Only once it is quiet does the player stay where they walk.
-        static bool wasDead = false;
+        static bool wasDead = false, frozen = false;
         static ULONGLONG holdUntil = 0, nextHold = 0;
         static int holds = 0;
         if (!dead)
@@ -1500,21 +1522,38 @@ namespace
                 holds = 0;
                 Log("VI-MP: alive again, put at the server's arrival point");
             }
-            if (w.spawn && holdUntil && now < holdUntil && now >= nextHold && holds < 8)
+            // Held still at the arrival point until the ground there is loaded (else the player fell under the map
+            // until the game's own fall check put them back).
+            if (frozen && (!holdUntil || now >= holdUntil || (N(COLLISION_LOADED) && invoke<bool>(N(COLLISION_LOADED), ped))))
+            {
+                frozen = false;
+                if (N(FREEZE_ENTITY))
+                    invokeVoid(N(FREEZE_ENTITY), ped, false);
+            }
+            if (w.spawn && holdUntil && now < holdUntil && now >= nextHold && holds < 20)
             {
                 nextHold = now + 500;
                 const Vector3 at = invoke<Vector3>(N(GET_ENTITY_COORDS), ped, false);
                 const float d2 = (at.x - w.x) * (at.x - w.x) + (at.y - w.y) * (at.y - w.y) + (at.z - w.z) * (at.z - w.z);
-                if (d2 > 30.0f * 30.0f || holds == 0)
+                const bool fell = at.z < w.z - 5.0f && (at.x - w.x) * (at.x - w.x) + (at.y - w.y) * (at.y - w.y) < 30.0f * 30.0f;
+                if (d2 > 30.0f * 30.0f || fell || holds == 0)
                 {
                     ++holds;
-                    invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), ped, Vector3{ w.x, w.y, w.z, 0 }, false, false, 0, -1.0f);
+                    if (N(REQUEST_COLLISION))
+                        invokeVoid(N(REQUEST_COLLISION), Vector3{ w.x, w.y, w.z, 0 });
+                    invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), ped, Vector3{ w.x, w.y, w.z + 0.5f, 0 }, false, false, 0, -1.0f);
                     if (N(SET_ENTITY_HEADING))
                         invokeVoid(N(SET_ENTITY_HEADING), ped, w.heading);
                     if (N(RESET_CAM))
                         invokeVoid(N(RESET_CAM));
+                    if (N(FREEZE_ENTITY) && N(COLLISION_LOADED) && !invoke<bool>(N(COLLISION_LOADED), ped))
+                    {
+                        invokeVoid(N(FREEZE_ENTITY), ped, true);
+                        frozen = true;
+                    }
                     if (holds > 1)
-                        Log("VI-MP: the game moved the respawned player (%.0f m away): put back at the arrival point", sqrtf(d2));
+                        Log(fell ? "VI-MP: the respawned player fell under the map: put back at the arrival point"
+                                 : "VI-MP: the game moved the respawned player (%.0f m away): put back at the arrival point", sqrtf(d2));
                 }
             }
             else if (now >= holdUntil)
@@ -1609,9 +1648,33 @@ namespace
         }
     }
 
+    // A hidden one the player got into: shown again and no longer looked after (it was hidden again with the
+    // player inside: the player went invisible and the car vanished).
+    void UnhideAmbient(const Entity& e)
+    {
+        if (N(FREEZE_ENTITY))
+            invokeVoid(N(FREEZE_ENTITY), e, false);
+        if (N(SET_ENTITY_COLLISION))
+            invokeVoid(N(SET_ENTITY_COLLISION), e, true, true);
+        if (N(SET_ENTITY_VISIBLE))
+            invokeVoid(N(SET_ENTITY_VISIBLE), e, true);
+        if (N(SET_ENTITY_VISIBLE_REAL))
+            invokeVoid(N(SET_ENTITY_VISIBLE_REAL), e, true, false);
+    }
+
     // The hidden ones, every 2 s: gone ones dropped, the rest hidden again (and sunk again if back above).
     void KeepHidden(ULONGLONG now, float playerZ)
     {
+        // The player's vehicle is never one of them (checked every call, not only every 2 s).
+        for (std::vector<Entity>* list : { &g_hiddenAmbient, &g_hiddenMission })
+            list->erase(std::remove_if(list->begin(), list->end(),
+                                       [](const Entity& e) {
+                                           const bool mine = (g_myCar.valid() && SameEntity(e, g_myCar)) || (g_myLastCar.valid() && SameEntity(e, g_myLastCar));
+                                           if (mine)
+                                               UnhideAmbient(e);
+                                           return mine;
+                                       }),
+                        list->end());
         static ULONGLONG next = 0;
         if (now < next)
             return;
@@ -1743,7 +1806,8 @@ namespace
                 // collision, frozen (looked after every 2 s).
                 if (N(IS_MISSION_ENTITY) && invoke<bool>(N(IS_MISSION_ENTITY), found[i]))
                 {
-                    if (!story && type == 1 && g_hiddenMission.size() < 2048)
+                    // Vehicles too: the scripts' scenario traffic (motorbikes, tractors, police cars) is theirs.
+                    if (!story && g_hiddenMission.size() < 2048)
                     {
                         HideAmbient(found[i], false);
                         if (N(FREEZE_ENTITY))
@@ -1861,13 +1925,15 @@ namespace
     // slot up to 4095 with generations 1 to 4 is tried with DOES_BLIP_EXIST, 400 a frame (a full pass in
     // about a second), then a 2 s pause. Under a guard: a fault turns it off. hide_blips=0 in VI-MP.ini
     // leaves the map alone.
+    // Generations 1 to 32: the trace shows live handles with generation 10 (0x2850a); 1 to 4 found none.
+    constexpr UINT32 kBlipGens = 32;
     bool BlipStepGuarded(UINT32& cursor, int budget, int* found)
     {
         __try
         {
-            for (int i = 0; i < budget && cursor < 4096u * 4u; ++i, ++cursor)
+            for (int i = 0; i < budget && cursor < 4096u * kBlipGens; ++i, ++cursor)
             {
-                const int handle = static_cast<int>(((cursor >> 2) << 8) | ((cursor & 3) + 1));
+                const int handle = static_cast<int>(((cursor / kBlipGens) << 8) | ((cursor % kBlipGens) + 1));
                 if (invoke<bool>(N(DOES_BLIP_EXIST), handle))
                 {
                     invokeVoid(N(SET_BLIP_SCALE), handle, 0.0f);
@@ -1882,21 +1948,57 @@ namespace
         }
     }
 
+    // Whole kinds of map icons turned off (blip_types_off= in VI-MP.ini, hex, comma separated), every 5 s.
+    bool BlipTypesOffGuarded(const std::vector<UINT32>& types)
+    {
+        __try
+        {
+            for (size_t i = 0; i < types.size(); ++i)
+                invokeVoid(N(SET_BLIP_TYPE_ENABLED), static_cast<int>(types[i]), false);   // a hash: pushed as int (no UINT32 overload)
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    void BlipTypesOff(ULONGLONG now)
+    {
+        static ULONGLONG next = 0;
+        static bool broken = false, logged = false;
+        if (broken || !N(SET_BLIP_TYPE_ENABLED) || g_set.blipTypesOff.empty() || now < next)
+            return;
+        next = now + 5000;
+        if (!BlipTypesOffGuarded(g_set.blipTypesOff))
+        {
+            broken = true;
+            Log("VI-MP: map icons: turning off icon types faulted, off until restart");
+        }
+        else if (!logged)
+        {
+            logged = true;
+            Log("VI-MP: map icons: %d icon types turned off", static_cast<int>(g_set.blipTypesOff.size()));
+        }
+    }
+
     void SweepBlips(ULONGLONG now)
     {
+        if (g_set.hideBlips)
+            BlipTypesOff(now);
         static UINT32 cursor = 0;
         static ULONGLONG pauseUntil = 0, nextLog = 0;
         static int found = 0, lastPass = -1;
         static bool broken = false;
         if (broken || !g_set.hideBlips || !N(DOES_BLIP_EXIST) || !N(SET_BLIP_SCALE) || now < pauseUntil)
             return;
-        if (!BlipStepGuarded(cursor, 400, &found))
+        if (!BlipStepGuarded(cursor, 2000, &found))
         {
             broken = true;
             Log("VI-MP: map icons: the sweep faulted, off until restart");
             return;
         }
-        if (cursor >= 4096u * 4u)
+        if (cursor >= 4096u * kBlipGens)
         {
             if (found != lastPass || now >= nextLog)
             {
