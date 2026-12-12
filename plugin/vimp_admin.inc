@@ -1,7 +1,11 @@
 // VI-MP's admin menu in game (included by vimp_sync.cpp). For a server's staff only: the server says
 // "ROLE admin" or "ROLE moderator" to this game (server.cfg admins= / moderators=, by Discord id).
 //
-//   F1  the menu: the players (distance), teleport to the one chosen (Enter), a vehicle (V, admins)
+//   F1  the menu, in tabs (Left / Right or Tab to switch, Up / Down to choose, Enter to do it):
+//         PLAYERS   teleport to the one chosen (staff)
+//         VEHICLES  the game's vehicles, made in front of you (admins; V still gives the next quick one)
+//         WEAPONS   the game's weapons, given to you (admins)
+//         TOOLS     your position (Enter or C copies it to the clipboard), fly mode and its speed (staff)
 //   F2  the same menu with its command line:  /tp <id|name>   /car [model]   /players
 //       /kick <id> [reason]   /ban <id> [reason]   /help
 //   Esc or F1 again: back to the game.
@@ -19,13 +23,19 @@ namespace admin
     HWND g_window = nullptr, g_game = nullptr;
     bool g_open = false, g_console = false;
     int g_choice = 0;
+    int g_tab = 0;                     // F1's tab: 0 players, 1 vehicles, 2 weapons, 3 tools
+    int g_scroll = 0;                  // the first row shown
+    float g_myX = 0, g_myY = 0, g_myZ = 0, g_myH = 0;   // this player's position (fiber), for TOOLS
+    bool g_fly = false;                // fly mode (TOOLS), read by the fiber
+    float g_flySpeed = 25.0f;          // m/s
+    std::atomic<bool> g_keys[256];     // keys held in the game (ScriptHookVI's keyboard handler), for fly mode
     std::wstring g_input;
     std::deque<std::wstring> g_lines;  // the console's output, the last 10
 
     struct Row { int id; std::string name; float x, y, z, distance; };
     std::vector<Row> g_rows;           // the players, refreshed by the fiber
 
-    struct Order { int kind; int target; UINT64 model; };   // 1 teleport, 2 vehicle, 3 clear
+    struct Order { int kind; int target; UINT64 model; };   // 1 teleport, 2 vehicle, 3 clear, 4 vehicle by spec (target = index), 5 weapon (target = index)
     std::deque<Order> g_orders;
 
     // Vehicles VISE's catalog verified (MurmurHash3 model keys), V picks the next one.
@@ -115,9 +125,40 @@ namespace admin
 
     // --- The menu window ---------------------------------------------------------------------
     // Two small panels: F1 the players (choose, teleport, vehicle), F2 the command console. One at a time.
-    constexpr int kW = 360, kH = 300;            // F1
+    constexpr int kW = 420, kH = 380;            // F1
     constexpr int kConsoleW = 500, kConsoleH = 230;   // F2
     SIZE PanelSize(bool console) { return console ? SIZE{ kConsoleW, kConsoleH } : SIZE{ kW, kH }; }
+
+    // The rows of F1's tab (under g_lock): left text, right text.
+    std::vector<std::pair<std::wstring, std::wstring>> RowsLocked()
+    {
+        std::vector<std::pair<std::wstring, std::wstring>> rows;
+        wchar_t right[64];
+        if (g_tab == 0)
+            for (const Row& r : g_rows)
+            {
+                swprintf_s(right, L"%.0f m", r.distance);
+                rows.push_back({ std::to_wstring(r.id) + L"   " + W(r.name), right });
+            }
+        else if (g_tab == 1 && g_role == 2)
+            for (const Spec& v : kVehicleSpecs)
+                rows.push_back({ W(v.label), L"" });
+        else if (g_tab == 2 && g_role == 2)
+            for (const Spec& w : kWeaponSpecs)
+                rows.push_back({ W(w.label), L"" });
+        else if (g_tab == 3 && g_role)
+        {
+            wchar_t pos[160];
+            swprintf_s(pos, L"%.2f, %.2f, %.2f  (heading %.2f)", g_myX, g_myY, g_myZ, g_myH);
+            rows.push_back({ pos, L"copy" });
+            rows.push_back({ L"Fly mode (W A S D, Space up, Ctrl down, Shift fast)", g_fly ? L"ON" : L"OFF" });
+            swprintf_s(right, L"%.0f m/s", g_flySpeed);
+            rows.push_back({ L"Fly speed", right });
+        }
+        return rows;
+    }
+
+    int RowCountLocked() { return static_cast<int>(RowsLocked().size()); }
 
     void Paint(HWND hwnd)
     {
@@ -147,26 +188,45 @@ namespace admin
         SelectObject(mem, small);
         SetTextColor(mem, RGB(255, 170, 215));
         RECT hint{ 14, 34, c.right - 14, 50 };
-        const wchar_t* keys = g_console ? L"Enter send  \x2022  /help  \x2022  F1 players  \x2022  Esc close"
-                            : g_role == 2 ? L"\x2191\x2193 choose  \x2022  Enter go to  \x2022  V vehicle  \x2022  F2 console  \x2022  Esc"
-                            : g_role ? L"\x2191\x2193 choose  \x2022  Enter go to  \x2022  F2 console  \x2022  Esc"
+        const wchar_t* keys = g_console ? L"Enter send  \x2022  /help  \x2022  F1 menu  \x2022  Esc close"
+                            : g_role ? L"\x2190\x2192 tab  \x2022  \x2191\x2193 choose  \x2022  Enter  \x2022  F2 console  \x2022  Esc"
                                      : L"F2 console  \x2022  Esc close";
         DrawTextW(mem, keys, -1, &hint, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         if (!g_console)
         {
-            // F1: the players, closest first.
+            // F1: the tabs, then the chosen tab's rows (scrolled to keep the chosen one in view).
+            static const wchar_t* const kTabs[] = { L"PLAYERS", L"VEHICLES", L"WEAPONS", L"TOOLS" };
+            SelectObject(mem, small);
+            int tx = 14;
+            for (int i = 0; i < 4; ++i)
+            {
+                SIZE sz{};
+                GetTextExtentPoint32W(mem, kTabs[i], static_cast<int>(wcslen(kTabs[i])), &sz);
+                RECT tr{ tx - 6, 52, tx + sz.cx + 6, 70 };
+                if (i == g_tab)
+                    FillRect(mem, &tr, accent);
+                SetTextColor(mem, i == g_tab ? RGB(255, 255, 255) : RGB(200, 170, 215));
+                DrawTextW(mem, kTabs[i], -1, &tr, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                tx += sz.cx + 18;
+            }
             SelectObject(mem, normal);
-            int y = 58;
-            if (g_rows.empty())
+            const std::vector<std::pair<std::wstring, std::wstring>> rows = RowsLocked();
+            const int top = 76, rowH = 26;
+            const int visible = std::max<int>(1, (c.bottom - 8 - top) / rowH);
+            if (g_choice < g_scroll)
+                g_scroll = g_choice;
+            if (g_choice >= g_scroll + visible)
+                g_scroll = g_choice - visible + 1;
+            if (rows.empty())
             {
                 SetTextColor(mem, RGB(200, 180, 215));
-                RECT r{ 14, y, c.right - 14, y + 26 };
-                DrawTextW(mem, L"No other player in the game.", -1, &r, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                RECT r{ 14, top, c.right - 14, top + rowH };
+                DrawTextW(mem, g_tab == 0 ? L"No other player in the game." : L"Staff only.", -1, &r, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
             }
-            for (size_t i = 0; i < g_rows.size() && y + 26 <= c.bottom - 8; ++i, y += 28)
+            for (int i = g_scroll, y = top; i < static_cast<int>(rows.size()) && i < g_scroll + visible; ++i, y += rowH)
             {
-                RECT r{ 8, y, c.right - 8, y + 26 };
-                const bool chosen = static_cast<int>(i) == g_choice;
+                RECT r{ 8, y, c.right - 8, y + rowH - 2 };
+                const bool chosen = i == g_choice;
                 if (chosen)
                 {
                     HBRUSH white = CreateSolidBrush(RGB(250, 245, 252));
@@ -174,13 +234,10 @@ namespace admin
                     DeleteObject(white);
                 }
                 SetTextColor(mem, chosen ? RGB(60, 20, 70) : RGB(255, 255, 255));
-                wchar_t line[200];
-                swprintf_s(line, L"%d   %s", g_rows[i].id, W(g_rows[i].name).c_str());
-                RECT tr{ r.left + 8, r.top, r.right - 80, r.bottom };
-                DrawTextW(mem, line, -1, &tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-                swprintf_s(line, L"%.0f m", g_rows[i].distance);
-                RECT dr{ r.right - 80, r.top, r.right - 8, r.bottom };
-                DrawTextW(mem, line, -1, &dr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+                RECT lr{ r.left + 8, r.top, r.right - 90, r.bottom };
+                DrawTextW(mem, rows[i].first.c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                RECT rr{ r.right - 90, r.top, r.right - 8, r.bottom };
+                DrawTextW(mem, rows[i].second.c_str(), -1, &rr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
             }
         }
         else
@@ -240,6 +297,72 @@ namespace admin
             g_orders.push_back({ 2, 0, model });
         }
         Say(L"Vehicle: " + W(name) + L" (in front of you)");
+    }
+
+    // This player's position, as text, to the clipboard ("x, y, z, heading").
+    void CopyPosition()
+    {
+        wchar_t text[160];
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            swprintf_s(text, L"%.2f, %.2f, %.2f, %.2f", g_myX, g_myY, g_myZ, g_myH);
+        }
+        bool ok = false;
+        if (OpenClipboard(g_window))
+        {
+            EmptyClipboard();
+            const size_t bytes = (wcslen(text) + 1) * sizeof(wchar_t);
+            if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes))
+            {
+                if (void* p = GlobalLock(mem))
+                {
+                    memcpy(p, text, bytes);
+                    GlobalUnlock(mem);
+                    ok = SetClipboardData(CF_UNICODETEXT, mem) != nullptr;
+                }
+                if (!ok)
+                    GlobalFree(mem);
+            }
+            CloseClipboard();
+        }
+        Say(ok ? std::wstring(L"Position copied: ") + text : std::wstring(L"Could not copy the position."));
+    }
+
+    // Enter on F1's row.
+    void Activate(int tab, int choice)
+    {
+        int role;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            role = g_role;
+        }
+        if (tab == 0)
+            Teleport(choice);
+        else if (tab == 1 && role == 2 && choice >= 0 && choice < static_cast<int>(sizeof(kVehicleSpecs) / sizeof(kVehicleSpecs[0])))
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            g_orders.push_back({ 4, choice, 0 });
+        }
+        else if (tab == 2 && role == 2 && choice >= 0 && choice < static_cast<int>(sizeof(kWeaponSpecs) / sizeof(kWeaponSpecs[0])))
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            g_orders.push_back({ 5, choice, 0 });
+        }
+        else if (tab == 3 && role)
+        {
+            if (choice == 0)
+                CopyPosition();
+            else if (choice == 1)
+            {
+                std::lock_guard<std::mutex> l(g_lock);
+                g_fly = !g_fly;
+            }
+            else if (choice == 2)
+            {
+                std::lock_guard<std::mutex> l(g_lock);
+                g_flySpeed = g_flySpeed < 15 ? 25.0f : g_flySpeed < 50 ? 60.0f : g_flySpeed < 100 ? 150.0f : 10.0f;
+            }
+        }
     }
 
     LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -309,21 +432,30 @@ namespace admin
                         g_input.pop_back();
                 }
             }
-            else if (wp == VK_UP || wp == VK_DOWN)
+            else if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_TAB)
             {
                 std::lock_guard<std::mutex> l(g_lock);
-                const int n = static_cast<int>(g_rows.size());
-                if (n)
-                    g_choice = (g_choice + (wp == VK_UP ? n - 1 : 1)) % n;
+                g_tab = (g_tab + (wp == VK_LEFT ? 3 : 1)) % 4;
+                g_choice = 0;
+                g_scroll = 0;
             }
-            else if (wp == VK_RETURN)
+            else if (wp == VK_UP || wp == VK_DOWN || wp == VK_PRIOR || wp == VK_NEXT)
             {
-                int choice;
+                std::lock_guard<std::mutex> l(g_lock);
+                const int n = RowCountLocked();
+                const int step = (wp == VK_PRIOR || wp == VK_NEXT) ? 10 : 1;
+                if (n)
+                    g_choice = (wp == VK_UP || wp == VK_PRIOR) ? std::max(0, g_choice - step) : std::min(n - 1, g_choice + step);
+            }
+            else if (wp == VK_RETURN || (wp == 'C' && g_tab == 3))
+            {
+                int choice, tab;
                 {
                     std::lock_guard<std::mutex> l(g_lock);
                     choice = g_choice;
+                    tab = g_tab;
                 }
-                Teleport(choice);
+                Activate(tab, choice);
             }
             else if (wp == 'V')
             {
@@ -347,6 +479,8 @@ namespace admin
 
     void Close()
     {
+        for (auto& k : g_keys)
+            k = false;   // keys held when the menu took the keyboard are not seen going up
         HWND game;
         {
             std::lock_guard<std::mutex> l(g_lock);
@@ -453,6 +587,8 @@ namespace admin
 
     void OnKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDownBefore, BOOL isUpNow)
     {
+        if (key < 256)
+            g_keys[key] = !isUpNow;   // held keys, for fly mode (no polling of the keyboard)
         if (isUpNow || wasDownBefore || (key != VK_F1 && key != VK_F2 && key != VK_F9))
             return;
         Press(key);
@@ -479,7 +615,7 @@ namespace admin
         }
         if (cmd == L"help")
         {
-            Say(L"/players  /clear  /tp <id|name>  /car [model]  /cars  /kick <id> [why]  /ban <id> [why]  /bans  /unban <id|IP>");
+            Say(L"/players  /clear  /tp <id|name>  /car [model]  /cars  /pos  /fly  /kick <id> [why]  /ban <id> [why]  /bans  /unban <id|IP>");
             return;
         }
         if (cmd == L"clear")
@@ -521,6 +657,22 @@ namespace admin
         if (!role)
         {
             Say(L"Not staff on this server.");
+            return;
+        }
+        if (cmd == L"pos")
+        {
+            CopyPosition();
+            return;
+        }
+        if (cmd == L"fly")
+        {
+            bool on;
+            {
+                std::lock_guard<std::mutex> l(g_lock);
+                g_fly = !g_fly;
+                on = g_fly;
+            }
+            Say(on ? L"Fly mode on." : L"Fly mode off.");
             return;
         }
         if (cmd == L"tp")
@@ -623,10 +775,191 @@ namespace admin
         if (status == 5 && id != 0xFFFFFFFF)
         {
             ::g_adminSpawns.push_back({ req.position[0], req.position[1], req.position[2], GetTickCount64() });   // kept by the clean-up
+            {
+                // The others make it too, at once (VEH, relayed by the server): before, they saw it only once
+                // it was driven.
+                char line[160];
+                sprintf_s(line, "VEH\t%llu\t%.3f\t%.3f\t%.3f\t%.3f", model, req.position[0], req.position[1], req.position[2], heading);
+                std::lock_guard<std::mutex> l(::g_lock);
+                g_adminOut.push_back(line);
+            }
             Say(L"Vehicle on its way.");
         }
         else
             Say(L"The game refused the vehicle (status " + std::to_wstring(status) + L").");
+    }
+
+    // A name's joaat (lower case), as the game keys its specs.
+    UINT32 Joaat(const char* s)
+    {
+        UINT32 h = 0;
+        for (; *s; ++s)
+        {
+            char c = *s;
+            if (c >= 'A' && c <= 'Z')
+                c += 32;
+            h += static_cast<BYTE>(c);
+            h += h << 10;
+            h ^= h >> 6;
+        }
+        h += h << 3;
+        h ^= h >> 11;
+        h += h << 15;
+        return h;
+    }
+
+    // A vehicle spec's model key: the game's own lookup (_GET_VEHICLE_MODEL_FROM_ITEM, as nanoeray's trainer
+    // does), else the key of the model's name (the spec without its "_base_spec" tail).
+    UINT64 ModelOfSpec(const char* spec)
+    {
+        constexpr UINT64 kModelFromItem = 0x745232A5EAF4CDBFull;
+        UINT64 model = shviNativeExists(kModelFromItem) ? invoke<UINT64>(kModelFromItem, static_cast<DWORD>(Joaat(spec))) : 0;
+        if (!model)
+        {
+            std::string name = spec;
+            const size_t cut = name.find('_');
+            model = ModelKey(cut == std::string::npos ? name : name.substr(0, cut));
+        }
+        return model;
+    }
+
+    // A weapon given to the player, by the game's own inventory functions (nanoeray's trainer, MIT): the
+    // script native for it needs a script callback a mod cannot supply, so its two inner steps are called.
+    // Their addresses are for one game build and are checked (their first bytes) before use: -100 when this
+    // build differs. Returns the request id (> 0), or a negative step number.
+    int GiveWeaponGuarded(UINT8* base, const Entity& ped, UINT32 spec, int ammo)
+    {
+        auto lockEnter = reinterpret_cast<void (*)(void*)>(base + 0x4b40);
+        auto lockLeave = reinterpret_cast<void (*)(void*)>(base + 0x4d9dab0);
+        auto parse = reinterpret_cast<bool (*)(void*, void*, void*)>(base + 0x192da80);
+        auto give = reinterpret_cast<void (*)(void*, void*, int*, void*)>(base + 0x192d2a0);
+        struct alignas(32) Block { UINT8 raw[0x140]; };
+        static Block opts, out, req, res, who;
+        memset(&opts, 0, sizeof opts);
+        memset(&out, 0, sizeof out);
+        memset(&req, 0, sizeof req);
+        memset(&res, 0, sizeof res);
+        memcpy(who.raw, &ped, 16);
+        memcpy(opts.raw + 0x10, &spec, 4);
+        int mode = 1;
+        memcpy(opts.raw + 0x18, &mode, 4);
+        memcpy(opts.raw + 0x1C, &ammo, 4);
+        UINT64 tag = 0xA1212100;
+        memcpy(out.raw + 0x78, &tag, 8);
+        int result = -1, other = -1;
+        __try
+        {
+            lockEnter(base + 0xaad44e0);
+            if (!parse(who.raw, opts.raw, out.raw))
+                result = -11;
+            else if (out.raw[0] == 1)
+                result = -12;
+            else
+            {
+                req.raw[0] = out.raw[0];
+                memcpy(req.raw + 0x28, out.raw + 0x28, 0x5B);
+                int none = -1;
+                memcpy(res.raw, &none, 4);
+                give(res.raw, who.raw, &other, req.raw);
+                memcpy(&result, res.raw, 4);
+                if (result <= 0)
+                    result = -13;
+            }
+            lockLeave(base + 0xaad44e0);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            result = -20;
+        }
+        return result;
+    }
+
+    int GiveWeapon(const Entity& ped, UINT32 spec, int ammo)
+    {
+        UINT8* base = reinterpret_cast<UINT8*>(g_base);
+        static const UINT8 sigParse[] = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28, 0x02, 0x00, 0x00 };
+        static const UINT8 sigGive[] = { 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x01, 0x00, 0x00 };
+        if (!base || !Readable(g_base + 0x192da80, sizeof sigParse) || !Readable(g_base + 0x192d2a0, sizeof sigGive) ||
+            memcmp(base + 0x192da80, sigParse, sizeof sigParse) || memcmp(base + 0x192d2a0, sigGive, sizeof sigGive))
+            return -100;
+        return GiveWeaponGuarded(base, ped, spec, ammo);
+    }
+
+    // Fly mode (staff): the player, or the vehicle they sit in, moved where the keys say along the camera's
+    // direction every frame (walls do not stop it), no collision, unhurt; 8 s unhurt after landing.
+    void FlyTick(const Entity& me, float dt)
+    {
+        static bool flying = false;
+        static Entity target{};
+        static float pos[3]{};
+        static ULONGLONG guardUntil = 0;
+        bool on;
+        float speed;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            on = g_fly && g_role;
+            speed = g_flySpeed;
+        }
+        const ULONGLONG now = GetTickCount64();
+        Entity e = ::g_myCar.valid() ? ::g_myCar : me;
+        if (!on || !me.valid())
+        {
+            if (flying)
+            {
+                flying = false;
+                if (N(SET_ENTITY_COLLISION))
+                    invokeVoid(N(SET_ENTITY_COLLISION), target, true, true);
+                if (N(FREEZE_ENTITY))
+                    invokeVoid(N(FREEZE_ENTITY), target, false);
+                guardUntil = now + 8000;
+                Say(L"Fly mode off.");
+            }
+            if (guardUntil && now > guardUntil)
+            {
+                guardUntil = 0;
+                if (N(SET_ENTITY_INVINCIBLE) && me.valid())
+                    invokeVoid(N(SET_ENTITY_INVINCIBLE), me, false);
+            }
+            return;
+        }
+        if (!flying || !SameEntity(e, target))
+        {
+            if (flying && N(SET_ENTITY_COLLISION))
+                invokeVoid(N(SET_ENTITY_COLLISION), target, true, true);
+            const Vector3 c = invoke<Vector3>(N(GET_ENTITY_COORDS), e, false);
+            pos[0] = c.x, pos[1] = c.y, pos[2] = c.z;
+            target = e;
+            if (!flying)
+                Say(L"Fly mode on: W A S D, Space up, Ctrl down, Shift faster.");
+            flying = true;
+        }
+        if (N(SET_ENTITY_INVINCIBLE))
+            invokeVoid(N(SET_ENTITY_INVINCIBLE), me, true);
+        if (N(SET_ENTITY_COLLISION))
+            invokeVoid(N(SET_ENTITY_COLLISION), e, false, false);
+        // The camera's direction: GET_FINAL_RENDERED_CAM_ROT(2), radians (pitch x, yaw z).
+        constexpr UINT64 kCamRot = 0x7A22D9359FD97A42ull;
+        float fwd[3] = { 0, 1, 0 }, right[3] = { 1, 0, 0 };
+        if (shviNativeExists(kCamRot))
+        {
+            const Vector3 rot = invoke<Vector3>(kCamRot, 2);
+            const float sx = sinf(rot.x), cx = cosf(rot.x), sz = sinf(rot.z), cz = cosf(rot.z);
+            fwd[0] = -sz * cx, fwd[1] = cz * cx, fwd[2] = sx;
+            right[0] = cz, right[1] = sz, right[2] = 0;
+        }
+        auto held = [](int vk) { return g_keys[vk].load(); };
+        const float f = (held('W') ? 1.0f : 0.0f) - (held('S') ? 1.0f : 0.0f);
+        const float r = (held('D') ? 1.0f : 0.0f) - (held('A') ? 1.0f : 0.0f);
+        const float u = (held(VK_SPACE) ? 1.0f : 0.0f) - (held(VK_CONTROL) ? 1.0f : 0.0f);
+        const float step = speed * (held(VK_SHIFT) ? 4.0f : 1.0f) * dt;
+        for (int i = 0; i < 3; ++i)
+            pos[i] += (fwd[i] * f + right[i] * r) * step;
+        pos[2] += u * step;
+        invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), e, Vector3{ pos[0], pos[1], pos[2], 0 }, false, false, 0, -1.0f);
+        if (N(SET_ENTITY_VELOCITY))
+            invokeVoid(N(SET_ENTITY_VELOCITY), e, Vector3{ 0, 0, 0, 0 });
+        if (N(SET_ENTITY_HEADING))
+            invokeVoid(N(SET_ENTITY_HEADING), e, atan2f(-fwd[0], fwd[1]));
     }
 
     // A vehicle of the given model exactly at a place (another player's), for the sync: true when asked.
@@ -677,6 +1010,19 @@ namespace admin
 
     void Tick(const Entity& me, const Vector3& p)
     {
+        // TOOLS: this player's position; fly mode.
+        {
+            const float h = me.valid() && N(GET_ENTITY_HEADING) ? invoke<float>(N(GET_ENTITY_HEADING), me) : 0.0f;
+            std::lock_guard<std::mutex> l(g_lock);
+            g_myX = p.x, g_myY = p.y, g_myZ = p.z, g_myH = h;
+        }
+        {
+            static ULONGLONG last = 0;
+            const ULONGLONG now = GetTickCount64();
+            const float dt = last && now > last ? std::min(0.1f, (now - last) / 1000.0f) : 0.016f;
+            last = now;
+            FlyTick(me, dt);
+        }
         // The player list for the menu (others, by distance).
         std::vector<Row> rows;
         int role;
@@ -713,6 +1059,34 @@ namespace admin
                     continue;
                 invokeVoid(N(SET_ENTITY_COORDS_NO_OFFSET), me, Vector3{ it->x + 1.5f, it->y, it->z + 0.3f, 0 }, false, false, 0, -1.0f);
                 Say(L"Teleported to " + W(it->name) + L".");
+            }
+            else if (o.kind == 4)
+            {
+                // VEHICLES: by spec, its model asked, made once in (the same way as /car).
+                const Spec& v = kVehicleSpecs[o.target];
+                if (!SpawnSupported())
+                {
+                    Say(L"Vehicles: not on this game build.");
+                    continue;
+                }
+                const UINT64 model = ModelOfSpec(v.spec);
+                Say(L"Vehicle: " + W(v.label) + L" (in front of you)");
+                g_carModel = model;
+                g_carSince = GetTickCount64();
+                invokeVoid(N(REQUEST_MODEL), model);
+            }
+            else if (o.kind == 5)
+            {
+                // WEAPONS: given with 250 rounds.
+                const Spec& w = kWeaponSpecs[o.target];
+                const int req = me.valid() ? GiveWeapon(me, Joaat(w.spec), 250) : -1;
+                if (req > 0)
+                    Say(L"Weapon given: " + W(w.label));
+                else if (req == -100)
+                    Say(L"Weapons: not on this game build.");
+                else
+                    Say(L"The game refused " + W(w.label) + L" (step " + std::to_wstring(-req) + L"; a full weapon slot?).");
+                Log("VI-MP: give weapon %s -> %d", w.spec, req);
             }
             else if (o.kind == 3)
             {

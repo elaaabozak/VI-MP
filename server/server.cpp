@@ -12,6 +12,7 @@
 //                      PLAYERS <name> <name> ...     PROFILES <name>|<discord id>|<avatar> ...
 //                      CHAT <from> <text>            KICK <reason>                PONG
 //                      INFO <players> <max> <name> <mode> <open|password> <discord ids, comma separated> <description> <country>
+//                           <resources, comma separated> <VI-MP version (VI_MP_VERSION_STR), since 0.1.1>
 //                      SESSION <token> <id>          (after WELCOME: the token the game shows with GAME)
 // In game (VI-MP.asi, its own connection, ~20 lines a second):
 //   game -> server     GAME <token>                  first line, the lobby's session token
@@ -55,6 +56,7 @@
 #include <cmath>
 #include <atomic>
 #include <cstdio>
+#include <deque>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -72,6 +74,9 @@ namespace fs = std::filesystem;
 #include "../../src/common/version.h"   // VI-AIO's version: players must have the same one
 #else
 #define VI_VERSION_STR "0.0.0"
+#endif
+#ifndef VI_MP_VERSION_STR
+#define VI_MP_VERSION_STR "0.1.0"
 #endif
 #ifndef VI_SYNC_REV
 #define VI_SYNC_REV "s0"
@@ -145,6 +150,8 @@ namespace
         bool game = false;
         ULONGLONG hitWindow = 0;       // HIT flood guard
         int hits = 0;
+        ULONGLONG vehWindow = 0;       // VEH flood guard
+        int vehs = 0;
         std::string lastPos;           // a game connection's last POS fields (sent to games that join later)
         float px = 0, py = 0;          // its last position (x, y), for who hears its moves
         bool placed = false;
@@ -156,6 +163,7 @@ namespace
 
     std::mutex g_lock;
     std::vector<std::shared_ptr<Client>> g_clients;
+    std::deque<std::string> g_worldVehicles;   // VEH lines (vehicles players made), the last 64, under g_lock
     std::map<std::string, std::string> g_convars;   // "set <name> <value>" lines of server.cfg
     std::atomic<bool> g_running{ true };
 
@@ -619,7 +627,47 @@ namespace
             Send(c, "ROLE\tmoderator");
         for (auto& o : others)
             Send(c, "POS\t" + std::to_string(o->id) + "\t" + o->name + "\t" + o->lastPos);
+        std::deque<std::string> vehicles;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            vehicles = g_worldVehicles;
+        }
+        for (const std::string& line : vehicles)
+            Send(c, line);
         return true;
+    }
+
+    // Vehicles players made (the admin menu's /car): VEH <model> <x> <y> <z> <heading> from that game,
+    // relayed to the others as VEH <id> <model> <x> <y> <z> <heading> so the vehicle is there for everyone
+    // at once (before, the others saw it only once its owner drove it). The last 64 are kept and sent to
+    // games that join later.
+    void RelayVehicle(Client& c, const std::string& arg)
+    {
+        if (arg.empty() || arg.size() > 120)
+            return;
+        int fields = 1;
+        for (const char ch : arg)
+        {
+            if (ch == '\t')
+                ++fields;
+            else if (!(std::isdigit(static_cast<unsigned char>(ch)) || ch == '-' || ch == '.' || ch == 'e' || ch == 'E' || ch == '+'))
+                return;
+        }
+        if (fields != 5)
+            return;
+        const ULONGLONG now = GetTickCount64();
+        if (now - c.vehWindow > 10000)
+            c.vehWindow = now, c.vehs = 0;
+        if (++c.vehs > 10)
+            return;   // ten a player every 10 s at most
+        const std::string line = "VEH\t" + std::to_string(c.id) + "\t" + arg;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            g_worldVehicles.push_back(line);
+            while (g_worldVehicles.size() > 64)
+                g_worldVehicles.pop_front();
+        }
+        BroadcastGames(line, c.id);
     }
 
     // POS from a game: checked (numbers only, a few fields), kept, relayed to the other games.
@@ -1000,7 +1048,7 @@ namespace
     }
 
     // --- The master server list (with "master = 1") ----------------------------------------------
-    struct Listed { std::string address, name, mode, players, maxPlayers, access; std::time_t seen = 0; };
+    struct Listed { std::string address, name, mode, players, maxPlayers, access; std::time_t seen = 0; std::string version; };
     std::mutex g_listLock;
     std::map<std::string, Listed> g_listed;
 
@@ -1053,7 +1101,7 @@ namespace
 
     // One HTTP request: POST /heartbeat (port) -> "OK" when the server answers INFO;
     // GET /list -> one line per server seen in the last 3 minutes:
-    // "S\t<address>\t<name>\t<mode>\t<players>\t<max>\t<open|password>".
+    // "S\t<address>\t<name>\t<mode>\t<players>\t<max>\t<open|password>\t<version>" (version: VI-MP's, empty before 0.1.1).
     void MasterRequest(SOCKET s, std::string peer)
     {
         DWORD timeout = 10000;
@@ -1104,9 +1152,9 @@ namespace
                             break;
                         from = t + 1;
                     }
-                    while (f.size() < 6)
+                    while (f.size() < 11)
                         f.push_back({});
-                    Listed e{ peer + ":" + std::to_string(port), Clean(f[3], 64), Clean(f[4], 32), f[1], f[2], f[5] == "password" ? "password" : "open", now };
+                    Listed e{ peer + ":" + std::to_string(port), Clean(f[3], 64), Clean(f[4], 32), f[1], f[2], f[5] == "password" ? "password" : "open", now, Clean(f[10], 32) };
                     std::lock_guard<std::mutex> l(g_listLock);
                     if (!g_listed.count(e.address))
                         Log("master list: " + e.name + " (" + e.address + ") is listed");
@@ -1126,7 +1174,7 @@ namespace
                         continue;
                     }
                     const Listed& e = it->second;
-                    answer += "S\t" + e.address + "\t" + e.name + "\t" + e.mode + "\t" + e.players + "\t" + e.maxPlayers + "\t" + e.access + "\n";
+                    answer += "S\t" + e.address + "\t" + e.name + "\t" + e.mode + "\t" + e.players + "\t" + e.maxPlayers + "\t" + e.access + "\t" + e.version + "\n";
                     ++it;
                 }
             }
@@ -1563,7 +1611,8 @@ namespace
                         }
                         Send(*c, "INFO\t" + std::to_string(JoinedCount()) + "\t" + std::to_string(g_cfg.maxPlayers) + "\t" + g_cfg.name + "\t" + g_cfg.mode +
                                      "\t" + (g_cfg.password.empty() ? "open" : "password") + "\t" + ids + "\t" +
-                                     (g_cfg.description.empty() ? g_cfg.motd : g_cfg.description) + "\t" + g_cfg.country + "\t" + ResourceList());
+                                     (g_cfg.description.empty() ? g_cfg.motd : g_cfg.description) + "\t" + g_cfg.country + "\t" + ResourceList() + "\t" +
+                                     VI_MP_VERSION_STR);   // the VI-MP version it runs, for the server list
                     }
                     goto done;
                 }
@@ -1582,6 +1631,11 @@ namespace
                 if (cmd == "POS" && c->game)
                 {
                     RelayPos(*c, arg);
+                    continue;
+                }
+                if (cmd == "VEH" && c->game)
+                {
+                    RelayVehicle(*c, arg);
                     continue;
                 }
                 // HIT <victim id> <damage>: this game hurt the victim's copy; the victim's game takes it
