@@ -6,6 +6,7 @@
     struct ServerRow
     {
         std::wstring name, address, mode, desc, country;   // desc: its line under the name; country: 2 letters (FR...)
+        std::wstring version;                              // the VI-MP version it runs ("0.1.1"); empty: older than 0.1.1
         std::vector<std::wstring> resources;               // the server's resources (INFO), shown as tags
         int players = 0, maxPlayers = 0;
         std::atomic<int> ping{ -2 };   // -2 not measured yet, -1 unreachable, else ms
@@ -13,7 +14,7 @@
         std::string ids;                      // its players' Discord ids (INFO), for friends
         ServerRow() = default;
         ServerRow(const ServerRow& o) : name(o.name), address(o.address), mode(o.mode), desc(o.desc), country(o.country), players(o.players), maxPlayers(o.maxPlayers), ping(o.ping.load()),
-                                        live(o.live), locked(o.locked), ids(o.ids), resources(o.resources) {}
+                                        live(o.live), locked(o.locked), ids(o.ids), resources(o.resources), version(o.version) {}
         ServerRow& operator=(const ServerRow& o)
         {
             name = o.name;
@@ -28,6 +29,7 @@
             locked = o.locked;
             ids = o.ids;
             resources = o.resources;
+            version = o.version;
             return *this;
         }
     };
@@ -43,7 +45,7 @@
         std::size_t index = 0;
         int ping = -1, players = 0, maxPlayers = 0;
         bool live = false, locked = false;
-        std::wstring name, mode, address, desc, country;
+        std::wstring name, mode, address, desc, country, version;
         std::vector<std::wstring> resources;
         std::string ids;
     };
@@ -350,6 +352,7 @@
                             else
                                 one += ch;
                     }
+                    info.version = f.size() >= 11 ? Widen(f[10].substr(0, 32)) : std::wstring();   // VI-MP 0.1.1 and later
                 }
             }
             closesocket(s);
@@ -415,6 +418,7 @@
             r.players = _wtoi(f[4].c_str());
             r.maxPlayers = _wtoi(f[5].c_str());
             r.locked = f[6] == L"password";
+            r.version = f.size() >= 8 ? f[7].substr(0, 32) : std::wstring();
             rows.push_back(r);
         }
         std::stable_sort(rows.begin(), rows.end(), [](const ServerRow& a, const ServerRow& b) { return a.players > b.players; });
@@ -512,6 +516,7 @@
             row.mode = info.mode;
         row.desc = info.desc;
         row.resources = info.resources;
+        row.version = info.version;
         row.country.clear();
         for (const wchar_t ch : info.country)
             if (row.country.size() < 2 && std::iswalpha(ch))
@@ -1914,12 +1919,17 @@
             if (g_selected >= 0 && g_selected < ServerCount())
             {
                 const ServerRow& s = Shown(g_selected);
+                // The VI-MP version it runs; a different one than ours cannot be joined (the server refuses it).
+                const std::wstring ours = VI_MP_VERSION_WSTR;
+                const std::wstring version = !s.version.empty() ? (s.version == ours ? s.version : s.version + T(L"  (yours: ", L"  (la vôtre : ") + ours + L")")
+                                           : s.live ? std::wstring(T(L"older than 0.1.1", L"antérieure à 0.1.1")) : std::wstring(L"\x2014");
                 SelectObject(dc, g_font.big);
                 PlainText(dc, s.name, RECT{ g_side.left + 20, dy + 38, g_side.right - 20, dy + 68 }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, kWhite);
                 const std::pair<std::wstring, std::wstring> lines[] = {
                     { T(L"Address", L"Adresse"), s.address },
                     { L"Mode", s.mode.empty() ? L"\x2014" : s.mode },
                     { T(L"Country", L"Pays"), s.country.empty() ? L"\x2014" : s.country },
+                    { L"Version", version },
                     { T(L"Access", L"Accès"), !s.live ? L"\x2014" : s.locked ? T(L"Password", L"Mot de passe") : T(L"Open", L"Ouvert") } };
                 int ly = dy + 74;
                 for (const auto& [key, value] : lines)
