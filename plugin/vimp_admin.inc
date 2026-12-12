@@ -1044,8 +1044,9 @@ namespace admin
             std::lock_guard<std::mutex> l(g_lock);
             g_role = role;
             g_rows = rows;
-            if (g_choice >= static_cast<int>(g_rows.size()))
-                g_choice = 0;
+            // Only the PLAYERS tab's rows are the players: the other tabs keep their own row.
+            if (g_tab == 0 && g_choice >= static_cast<int>(g_rows.size()))
+                g_choice = std::max(0, static_cast<int>(g_rows.size()) - 1);
             orders.swap(g_orders);
         }
         for (const std::string& line : said)
