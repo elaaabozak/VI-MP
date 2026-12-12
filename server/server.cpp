@@ -458,11 +458,24 @@ namespace
         return s;
     }
 
+    // One line to a client. A send that fails or does not finish (the peer stopped reading; the
+    // accepted sockets have a send timeout) shuts the connection, and the client's own thread then
+    // ends it as usual. Before, the sending thread waited inside the send for as long as the peer
+    // kept the connection open, and every other thread that relays to that peer waited on the lock.
     void Send(Client& c, const std::string& line)
     {
         std::lock_guard<std::mutex> l(c.sendLock);
         const std::string data = line + "\n";
-        send(c.socket, data.data(), static_cast<int>(data.size()), 0);
+        if (send(c.socket, data.data(), static_cast<int>(data.size()), 0) < static_cast<int>(data.size()))
+            shutdown(c.socket, SD_BOTH);
+    }
+
+    // A connection that said HELLO or GAME gets no receive timeout: the Discord sign-in can take
+    // minutes and an idle lobby hours.
+    void NoReceiveTimeout(SOCKET s)
+    {
+        DWORD none = 0;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&none), sizeof(none));
     }
 
     void Broadcast(const std::string& line)
@@ -758,11 +771,18 @@ namespace
         return lines;
     }
 
+    // A number a game sent as a place in the world: finite and inside the map. Checked where the
+    // value enters, so no list, print or relay ever sees one outside.
+    bool WorldFloat(float v)
+    {
+        return std::isfinite(v) && std::fabs(v) < 100000.0f;
+    }
+
     // VEH <owner> <model> <x> <y> <z> <heading>: a world vehicle, as the games read it.
     std::string VehicleLine(const WorldVehicle& v)
     {
         char pos[96];
-        sprintf_s(pos, "%.3f\t%.3f\t%.3f\t%.3f", v.x, v.y, v.z, v.heading);
+        snprintf(pos, sizeof(pos), "%.3f\t%.3f\t%.3f\t%.3f", v.x, v.y, v.z, v.heading);
         return "VEH\t" + std::to_string(v.owner) + "\t" + v.model + "\t" + pos;
     }
 
@@ -880,12 +900,15 @@ namespace
             c.vehWindow = now, c.vehs = 0;
         if (++c.vehs > 10)
             return;   // ten a player every 10 s at most
+        WorldVehicle v;
+        v.owner = c.id;
+        v.model = arg.substr(0, arg.find('\t'));
+        // Not four places in the world: the vehicle is neither kept nor relayed.
+        if (sscanf_s(arg.c_str() + v.model.size(), "%f\t%f\t%f\t%f", &v.x, &v.y, &v.z, &v.heading) != 4 ||
+            !WorldFloat(v.x) || !WorldFloat(v.y) || !WorldFloat(v.z) || !WorldFloat(v.heading))
+            return;
         const std::string line = "VEH\t" + std::to_string(c.id) + "\t" + arg;
         {
-            WorldVehicle v;
-            v.owner = c.id;
-            v.model = arg.substr(0, arg.find('\t'));
-            sscanf_s(arg.c_str() + v.model.size(), "%f\t%f\t%f\t%f", &v.x, &v.y, &v.z, &v.heading);
             std::lock_guard<std::mutex> l(g_lock);
             AddWorldVehicle(v);
         }
@@ -997,8 +1020,12 @@ namespace
         }
         if (fields < 5 || fields > 24)
             return;
-        float x = 0, y = 0;
-        sscanf_s(arg.c_str(), "%f\t%f", &x, &y);
+        float x = 0, y = 0, z = 0, heading = 0;
+        // The first four fields are the player's place in the world. A line that does not start with
+        // one is dropped: it would go to every other game as it is.
+        if (sscanf_s(arg.c_str(), "%f\t%f\t%f\t%f", &x, &y, &z, &heading) != 4 ||
+            !WorldFloat(x) || !WorldFloat(y) || !WorldFloat(z) || !WorldFloat(heading))
+            return;
         // Interest areas (many players): a move goes at full rate (20 Hz) to the players within
         // kNear metres, once a second to the others (they still see where everyone is, coarsely).
         constexpr float kNear = 400.0f;
@@ -2049,6 +2076,7 @@ namespace
                 if (cmd == "GAME" && !helloed && !c->game)
                 {
                     helloed = true;
+                    NoReceiveTimeout(c->socket);
                     if (!AttachGame(*c, Trim(arg)))
                     {
                         Send(*c, "GAMEFAIL\tUnknown session: join the server from VI-MP first.");
@@ -2214,6 +2242,7 @@ namespace
                 if (cmd == "HELLO" && !helloed)
                 {
                     helloed = true;
+                    NoReceiveTimeout(c->socket);
                     // HELLO <protocol> <name> [<password>] [<VI-MP's version>]
                     std::vector<std::string> f;
                     for (std::size_t from = 0;;)
@@ -2472,8 +2501,24 @@ int main(int argc, char** argv)
         c->address = ip;
         {
             std::lock_guard<std::mutex> l(g_lock);
-            g_clients.push_back(c);
+            // Every player in game has two connections, lobby and game. Past a bound over the player
+            // limit a new one is closed at once, so idle connections cannot take all the threads.
+            if (g_clients.size() > static_cast<std::size_t>(2 * g_cfg.maxPlayers + 16))
+                c.reset();
+            else
+                g_clients.push_back(c);
         }
+        if (!c)
+        {
+            closesocket(s);
+            continue;
+        }
+        // Ten seconds to finish a send: long enough for a slow link while a loading-screen file goes
+        // out in chunks, short enough that a peer which stopped reading is dropped. Thirty seconds
+        // for the first line (HELLO or GAME); Serve lifts that when it arrives.
+        DWORD sndTimeout = 10000, rcvTimeout = 30000;
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sndTimeout), sizeof(sndTimeout));
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeout), sizeof(rcvTimeout));
         std::thread(Serve, c).detach();
     }
 }
