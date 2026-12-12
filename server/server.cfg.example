@@ -37,6 +37,15 @@ public = 1
 
 # Resources (mods, scripts) to load, one "ensure <folder>" per line.
 # Each is a folder in the resources folder beside Launch Server.exe.
+ensure VI-MPServer
+ensure VI-MPChat
+ensure VI-MPSpawn
+ensure VI-MPFreeroam
+ensure VI-MPHealth
+ensure VI-MPWeapons
+ensure VI-MPBlips
+ensure VI-MPMaps
+ensure VI-MPIcon
 
 # Discord: 1 = every player is signed in with Discord (VI-MP does it), so this
 # server knows their Discord id (bans: bans.txt, console "ban <id>"). Nothing

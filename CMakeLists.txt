@@ -15,6 +15,6 @@ target_link_libraries(launch_server PRIVATE vi_lua ws2_32 winhttp bcrypt)
 if(MSVC)
     target_compile_options(launch_server PRIVATE /utf-8 /W4)
 endif()
-# The example resources beside the exe (resources\basic ...).
+# The example resources beside the exe (resources\VI-MPServer ...).
 add_custom_command(TARGET launch_server POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/server/resources $<TARGET_FILE_DIR:launch_server>/resources)

@@ -1,5 +1,5 @@
 -- VI-MP example resource: welcome message, a few chat commands, join/leave notices.
--- Started by "ensure basic" in server.cfg. Copy this folder to start your own resource.
+-- Started by "ensure VI-MPServer" in server.cfg. Copy this folder to start your own resource.
 fx_version 'cerulean'
 game 'gta6'
 

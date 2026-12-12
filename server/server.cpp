@@ -20,6 +20,8 @@
 //   server -> game     GAMEOK <id>                   GAMEFAIL <reason>
 //                      POS <id> <name> <x> <y> <z> <heading> <speed> [...]   another player's state
 //                      GONE <id>                     that player has left the game
+//                      VEH <owner> <model> <x> <y> <z> <heading>   a world vehicle (made, or parked where it was left)
+//                      VEHCLEAR <x> <y> <z> <radius>  the parked vehicles there are gone (staff /clear)
 // Config: server.cfg beside the exe (key = value, "ensure <resource>" lines, # comments). On the
 // first start in a console it is made by a few setup questions (name, max players, port,
 // password, server list, resources); after that it is read as it is.
@@ -98,6 +100,8 @@ namespace
         bool ambient = false;        // the game's own passers-by and traffic
         bool story = false;          // the story: missions, their map icons, random events, police
         std::string blockScripts;    // more game scripts every player stops (names, comma separated)
+        int timeStart = 12 * 60;     // the game's time of day when the server starts (minutes after midnight)
+        int timeMinuteMs = 2000;     // real milliseconds per game minute (the game's own pace); 0: the time stays still
         std::string playerModel = "0x6F4A92E77592F563";   // the line under the name in the server list
         std::string country;       // two letters (FR, BE, US...): its flag in the list (empty: a white flag, not set)
         int port = 30120;
@@ -152,9 +156,16 @@ namespace
         int hits = 0;
         ULONGLONG vehWindow = 0;       // VEH flood guard
         int vehs = 0;
+        ULONGLONG eventWindow = 0;     // SEVENT flood guard
+        int events = 0;
         std::string lastPos;           // a game connection's last POS fields (sent to games that join later)
+        std::string outfit;            // its player's clothes (OUTFIT item list), for games that join later; under g_lock
+        std::string look;              // its player's car look (LOOK preset<TAB>items), likewise
+        std::string damage;            // its player's car damage (DMG, 12 hex digits), likewise
+        std::string character;         // its player's chosen character model (CHAR, 16 hex digits; empty: the server's), likewise
         float px = 0, py = 0;          // its last position (x, y), for who hears its moves
         bool placed = false;
+        int driveKey = 0;              // the world vehicle this game's player drives now (WorldVehicle::key), 0 none
         std::map<int, unsigned long long> farSent;   // per other player: when their far move was last sent (ms)
         std::string dropReason;        // why the server closed it (kicked by a resource or the console)
         std::mutex sendLock;
@@ -163,7 +174,19 @@ namespace
 
     std::mutex g_lock;
     std::vector<std::shared_ptr<Client>> g_clients;
-    std::deque<std::string> g_worldVehicles;   // VEH lines (vehicles players made), the last 64, under g_lock
+    // The vehicles of the world (made by a player, or driven by one): where each one is now, so a game that
+    // joins (or comes back) makes them where they were left, not where they were first made. A vehicle being
+    // driven is not sent to joiners (its driver's copy brings it). The last 64, under g_lock.
+    struct WorldVehicle
+    {
+        int key = 0;          // this server's own number for it
+        int owner = 0;        // the player who made it (or first drove it)
+        std::string model;    // decimal, as the games send it
+        float x = 0, y = 0, z = 0, heading = 0;
+        int driver = 0;       // the player driving it now, 0 parked
+    };
+    std::deque<WorldVehicle> g_worldVehicles;
+    int g_nextVehicleKey = 0;
     std::map<std::string, std::string> g_convars;   // "set <name> <value>" lines of server.cfg
     std::atomic<bool> g_running{ true };
 
@@ -235,6 +258,10 @@ namespace
                "#   0x0FFFDD3E009C810B  0x8C3E134C5C6799EE  0x630E88BC4361AEE4  0x1004A37EAECC10A3\n"
                "# Empty: each player gets one of these, picked from their id.\n"
                "player_model = " << g_cfg.playerModel << "\n\n"
+               "# The game's time of day, the same for every player: where it starts (HH:MM) and how many real\n"
+               "# milliseconds a game minute lasts (2000 is the game's own pace; 0 keeps the time still).\n"
+               "time_start = " << (g_cfg.timeStart / 60 < 10 ? "0" : "") << g_cfg.timeStart / 60 << ":" << (g_cfg.timeStart % 60 < 10 ? "0" : "") << g_cfg.timeStart % 60 << "\n"
+               "time_minute_ms = " << g_cfg.timeMinuteMs << "\n\n"
                "# The game's own passers-by and traffic (off: only the players and their vehicles,\n"
                "# everything the same for everyone).\n"
                "ambient_peds = " << (g_cfg.ambient ? "on" : "off") << "\n\n"
@@ -392,6 +419,13 @@ namespace
             else if (k == "description") g_cfg.description = v;
             else if (k == "spawn") g_cfg.spawn = v == "-6321.68 79.21 8.03 0" ? std::string("-2286.18 -675.50 10.08 3.96") : v;   // the old default: the new one
             else if (k == "player_model") g_cfg.playerModel = v;
+            else if (k == "time_start")
+            {
+                int h = 12, m = 0;
+                if (sscanf_s(v.c_str(), "%d:%d", &h, &m) >= 1 && h >= 0 && h < 24 && m >= 0 && m < 60)
+                    g_cfg.timeStart = h * 60 + m;
+            }
+            else if (k == "time_minute_ms") g_cfg.timeMinuteMs = std::max(0, atoi(v.c_str()));
             else if (k == "ambient_peds") g_cfg.ambient = v == "on" || v == "1" || v == "true";
             else if (k == "story") g_cfg.story = v == "on" || v == "1" || v == "true";
             else if (k == "block_scripts") g_cfg.blockScripts = v;
@@ -443,6 +477,28 @@ namespace
                 Send(*c, line);
     }
 
+    void BroadcastGames(const std::string& line, int except);
+
+    // This connection's Discord id is in the list (staff). Out of the connection loop: as a lambda there,
+    // MSVC 14.38 hit an internal compiler error (C1001) once the loop grew.
+    bool IsListed(const Client& c, const std::vector<std::string>& ids)
+    {
+        return !c.discordId.empty() && std::find(ids.begin(), ids.end(), c.discordId) != ids.end();
+    }
+
+    // CHAR: the character the player chose (a ped model key, 16 hex digits; 0: the server's own). Kept for
+    // games that join later and passed on to the others, who draw the player with it.
+    void SetCharacter(Client& c, const std::string& arg)
+    {
+        if (arg.size() != 16 || arg.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+            return;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            c.character = arg == "0000000000000000" ? std::string() : arg;
+        }
+        BroadcastGames("CHAR\t" + std::to_string(c.id) + "\t" + arg, c.id);
+    }
+
     // A line to every game connection but the player's own.
     void BroadcastGames(const std::string& line, int except)
     {
@@ -454,6 +510,64 @@ namespace
         for (auto& c : all)
             if (c->game && c->id != except)
                 Send(*c, line);
+    }
+
+    // The game's time of day, the same for everyone: from time_start at the server's start, at time_minute_ms
+    // per game minute. "TIME <seconds after midnight> <time_minute_ms>", every 5 s to every game and to each one as it joins.
+    ULONGLONG g_timeBase = 0;
+    std::string TimeLine()
+    {
+        if (!g_timeBase)
+            g_timeBase = GetTickCount64();
+        double minutes = g_cfg.timeStart;
+        if (g_cfg.timeMinuteMs > 0)
+            minutes += static_cast<double>(GetTickCount64() - g_timeBase) / g_cfg.timeMinuteMs;
+        const long long secs = static_cast<long long>(minutes * 60.0) % (24 * 3600);
+        return "TIME\t" + std::to_string(secs) + "\t" + std::to_string(g_cfg.timeMinuteMs);
+    }
+
+    // Text as a JSON string (for the events sent to the games' client scripts).
+    std::string JsonText(const std::string& s)
+    {
+        std::string out = "\"";
+        for (const char ch : s)
+        {
+            const unsigned char u = static_cast<unsigned char>(ch);
+            if (ch == '"') out += "\\\"";
+            else if (ch == '\\') out += "\\\\";
+            else if (u < 0x20)
+            {
+                char e[8];
+                sprintf_s(e, "\\u%04x", u);
+                out += e;
+            }
+            else
+                out += ch;
+        }
+        return out + "\"";
+    }
+
+    // A chat line to the players' games (the chat resource's chat:addMessage), to one player (id) or
+    // all (-1). Author "*": a notice (no author shown).
+    void ChatToGames(int target, const std::string& author, const std::string& text)
+    {
+        const std::string args = author == "*" ? JsonText(text) : JsonText(author) + "," + JsonText(text);
+        const std::string line = "CEVENT\tchat:addMessage\t[{\"args\":[" + args + "]}]";
+        std::vector<std::shared_ptr<Client>> all;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            all = g_clients;
+        }
+        for (auto& c : all)
+            if (c->game && (target < 0 || c->id == target))
+                Send(*c, line);
+    }
+
+    // A chat line to the lobbies and the games of everyone.
+    void BroadcastChat(const std::string& author, const std::string& text)
+    {
+        Broadcast("CHAT\t" + author + "\t" + text);
+        ChatToGames(-1, author, text);
     }
 
     void SendPlayers()
@@ -595,6 +709,88 @@ namespace
     }
 
     // GAME <token>: the game's own connection takes the identity of the lobby that owns the token.
+    // The client scripts (VI-MP.asi's Lua): CSCRIPT <resource> <file> <base64>, then CSTART <resource>.
+    std::string Base64(const std::string& in)
+    {
+        static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve((in.size() + 2) / 3 * 4);
+        size_t i = 0;
+        for (; i + 2 < in.size(); i += 3)
+        {
+            const unsigned v = (static_cast<unsigned char>(in[i]) << 16) | (static_cast<unsigned char>(in[i + 1]) << 8) | static_cast<unsigned char>(in[i + 2]);
+            out += k[(v >> 18) & 63];
+            out += k[(v >> 12) & 63];
+            out += k[(v >> 6) & 63];
+            out += k[v & 63];
+        }
+        if (i + 1 == in.size())
+        {
+            const unsigned v = static_cast<unsigned char>(in[i]) << 16;
+            out += k[(v >> 18) & 63];
+            out += k[(v >> 12) & 63];
+            out += "==";
+        }
+        else if (i + 2 == in.size())
+        {
+            const unsigned v = (static_cast<unsigned char>(in[i]) << 16) | (static_cast<unsigned char>(in[i + 1]) << 8);
+            out += k[(v >> 18) & 63];
+            out += k[(v >> 12) & 63];
+            out += k[(v >> 6) & 63];
+            out += '=';
+        }
+        return out;
+    }
+
+    std::vector<std::string> ClientScriptLines(const std::string& resource)
+    {
+        std::vector<std::string> lines;
+        std::string last;
+        for (const auto& f : vimp::script::ClientFiles(resource))
+        {
+            if (!last.empty() && last != f.resource)
+                lines.push_back("CSTART\t" + last);
+            last = f.resource;
+            lines.push_back("CSCRIPT\t" + f.resource + "\t" + f.file + "\t" + Base64(f.code));
+        }
+        if (!last.empty())
+            lines.push_back("CSTART\t" + last);
+        return lines;
+    }
+
+    // VEH <owner> <model> <x> <y> <z> <heading>: a world vehicle, as the games read it.
+    std::string VehicleLine(const WorldVehicle& v)
+    {
+        char pos[96];
+        sprintf_s(pos, "%.3f\t%.3f\t%.3f\t%.3f", v.x, v.y, v.z, v.heading);
+        return "VEH\t" + std::to_string(v.owner) + "\t" + v.model + "\t" + pos;
+    }
+
+    // Under g_lock: one more world vehicle; past 64, the oldest parked one goes.
+    WorldVehicle& AddWorldVehicle(WorldVehicle v)
+    {
+        v.key = ++g_nextVehicleKey;
+        g_worldVehicles.push_back(v);
+        while (g_worldVehicles.size() > 64)
+        {
+            const auto old = std::find_if(g_worldVehicles.begin(), g_worldVehicles.end(), [](const WorldVehicle& w) { return !w.driver; });
+            if (old == g_worldVehicles.end())
+                break;
+            g_worldVehicles.erase(old);
+        }
+        return g_worldVehicles.back();
+    }
+
+    WorldVehicle* FindWorldVehicle(int key)
+    {
+        if (!key)
+            return nullptr;
+        for (WorldVehicle& v : g_worldVehicles)
+            if (v.key == key)
+                return &v;
+        return nullptr;
+    }
+
     bool AttachGame(Client& c, const std::string& token)
     {
         std::vector<std::shared_ptr<Client>> others;
@@ -627,12 +823,36 @@ namespace
             Send(c, "ROLE\tmoderator");
         for (auto& o : others)
             Send(c, "POS\t" + std::to_string(o->id) + "\t" + o->name + "\t" + o->lastPos);
-        std::deque<std::string> vehicles;
+        std::vector<std::string> outfits;
         {
             std::lock_guard<std::mutex> l(g_lock);
-            vehicles = g_worldVehicles;
+            for (auto& o : others)
+                if (!o->outfit.empty())
+                    outfits.push_back("OUTFIT\t" + std::to_string(o->id) + "\t" + o->outfit);
+            for (auto& o : others)
+                if (!o->look.empty())
+                    outfits.push_back("LOOK\t" + std::to_string(o->id) + "\t" + o->look);
+            for (auto& o : others)
+                if (!o->damage.empty())
+                    outfits.push_back("DMG\t" + std::to_string(o->id) + "\t" + o->damage);
+            for (auto& o : others)
+                if (!o->character.empty())
+                    outfits.push_back("CHAR\t" + std::to_string(o->id) + "\t" + o->character);
+        }
+        for (const std::string& line : outfits)
+            Send(c, line);
+        Send(c, TimeLine());
+        std::vector<std::string> vehicles;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            for (const WorldVehicle& v : g_worldVehicles)
+                if (!v.driver)
+                    vehicles.push_back(VehicleLine(v));
         }
         for (const std::string& line : vehicles)
+            Send(c, line);
+        // Every running resource's client scripts, for this game's Lua.
+        for (const std::string& line : ClientScriptLines(std::string()))
             Send(c, line);
         return true;
     }
@@ -662,18 +882,110 @@ namespace
             return;   // ten a player every 10 s at most
         const std::string line = "VEH\t" + std::to_string(c.id) + "\t" + arg;
         {
+            WorldVehicle v;
+            v.owner = c.id;
+            v.model = arg.substr(0, arg.find('\t'));
+            sscanf_s(arg.c_str() + v.model.size(), "%f\t%f\t%f\t%f", &v.x, &v.y, &v.z, &v.heading);
             std::lock_guard<std::mutex> l(g_lock);
-            g_worldVehicles.push_back(line);
-            while (g_worldVehicles.size() > 64)
-                g_worldVehicles.pop_front();
+            AddWorldVehicle(v);
         }
         BroadcastGames(line, c.id);
+    }
+
+    // Under g_lock: the world vehicle a player drives (POS: vehicle model, owner 0 = the driver), followed: taken
+    // when they get in (the parked one of that model within 8 m, else a new one), moved with them, left where
+    // they get out. What every other game shows already (their copies park where the driver left).
+    void TrackDriving(Client& c, const std::string& arg)
+    {
+        std::vector<std::string> f;
+        for (size_t from = 0;;)
+        {
+            const size_t t = arg.find('\t', from);
+            f.push_back(arg.substr(from, t == std::string::npos ? std::string::npos : t - from));
+            if (t == std::string::npos)
+                break;
+            from = t + 1;
+        }
+        const bool driving = f.size() >= 8 && !f[5].empty() && f[5] != "0" && atoi(f[7].c_str()) == 0;
+        WorldVehicle* cur = FindWorldVehicle(c.driveKey);
+        if (!driving)
+        {
+            if (cur && cur->driver == c.id)
+                cur->driver = 0;
+            c.driveKey = 0;
+            return;
+        }
+        const float x = static_cast<float>(atof(f[0].c_str())), y = static_cast<float>(atof(f[1].c_str()));
+        const float z = static_cast<float>(atof(f[2].c_str())), heading = static_cast<float>(atof(f[3].c_str()));
+        if (cur && cur->model != f[5])
+        {
+            if (cur->driver == c.id)
+                cur->driver = 0;
+            cur = nullptr;
+        }
+        if (!cur)
+        {
+            float best = 8.0f * 8.0f;
+            for (WorldVehicle& v : g_worldVehicles)
+            {
+                if (v.model != f[5] || (v.driver && v.driver != c.id) || fabsf(v.z - z) > 6.0f)
+                    continue;
+                const float d = (v.x - x) * (v.x - x) + (v.y - y) * (v.y - y);
+                if (d < best)
+                    best = d, cur = &v;
+            }
+            if (!cur)
+            {
+                WorldVehicle v;
+                v.owner = c.id;
+                v.model = f[5];
+                cur = &AddWorldVehicle(v);
+            }
+        }
+        cur->driver = c.id;
+        cur->x = x, cur->y = y, cur->z = z, cur->heading = heading;
+        c.driveKey = cur->key;
+    }
+
+    // Under g_lock: a game left: the vehicle its player drove stays where they left it.
+    void ReleaseDriving(Client& c)
+    {
+        if (WorldVehicle* v = FindWorldVehicle(c.driveKey); v && v->driver == c.id)
+            v->driver = 0;
+        c.driveKey = 0;
+    }
+
+    // VEHCLEAR <x> <y> <z> <radius> from a staff member's game (the admin menu's /clear): the parked world
+    // vehicles there go for everyone, also for games that join later.
+    void ClearVehicles(Client& c, const std::string& arg)
+    {
+        float x = 0, y = 0, z = 0, r = 0;
+        if (sscanf_s(arg.c_str(), "%f\t%f\t%f\t%f", &x, &y, &z, &r) != 4 || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+            !(r > 0.0f && r <= 500.0f))
+            return;
+        const auto staff = [&](const std::vector<std::string>& ids) { return !c.discordId.empty() && std::find(ids.begin(), ids.end(), c.discordId) != ids.end(); };
+        if (!staff(g_cfg.admins) && !staff(g_cfg.moderators))
+            return;
+        int n = 0;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            for (auto it = g_worldVehicles.begin(); it != g_worldVehicles.end();)
+            {
+                const bool near_ = !it->driver && (it->x - x) * (it->x - x) + (it->y - y) * (it->y - y) + (it->z - z) * (it->z - z) < r * r;
+                n += near_ ? 1 : 0;
+                it = near_ ? g_worldVehicles.erase(it) : it + 1;
+            }
+        }
+        char line[160];
+        sprintf_s(line, "VEHCLEAR\t%.2f\t%.2f\t%.2f\t%.1f", x, y, z, r);
+        BroadcastGames(line, c.id);
+        Log(c.name + ": cleared " + std::to_string(n) + " world vehicle(s)");
     }
 
     // POS from a game: checked (numbers only, a few fields), kept, relayed to the other games.
     void RelayPos(Client& c, const std::string& arg)
     {
-        if (arg.size() > 240)
+        if (arg.size() > 360)
             return;
         int fields = 1;
         for (const char ch : arg)
@@ -683,7 +995,7 @@ namespace
             else if (!(std::isdigit(static_cast<unsigned char>(ch)) || ch == '-' || ch == '.' || ch == 'e' || ch == 'E' || ch == '+'))
                 return;
         }
-        if (fields < 5 || fields > 16)
+        if (fields < 5 || fields > 24)
             return;
         float x = 0, y = 0;
         sscanf_s(arg.c_str(), "%f\t%f", &x, &y);
@@ -696,6 +1008,7 @@ namespace
         {
             std::lock_guard<std::mutex> l(g_lock);
             c.lastPos = arg;
+            TrackDriving(c, arg);
             c.px = x;
             c.py = y;
             c.placed = true;
@@ -1317,6 +1630,22 @@ namespace
                 Broadcast(line);
             else if (const auto c = FindPlayer(target))
                 Send(*c, line);
+            // The same to the player's game, for its client scripts (VI-MP.asi's Lua).
+            const std::string game = "CEVENT\t" + OneLine(name) + "\t" + OneLine(argsJson);
+            if (target < 0)
+                BroadcastGames(game, -1);
+            else if (const auto g = FindPlayer(target, true))
+                Send(*g, game);
+        }
+        void ClientResource(const std::string& name, bool started) override
+        {
+            if (!started)
+            {
+                BroadcastGames("CSTOP\t" + name, -1);
+                return;
+            }
+            for (const std::string& line : ClientScriptLines(name))
+                BroadcastGames(line, -1);
         }
         void Chat(int target, const std::string& author, const std::string& text) override
         {
@@ -1356,51 +1685,119 @@ namespace
             for (const std::string& cmd : vimp::script::Commands())
                 if (cmd.find(' ') == std::string::npos)
                     list += (list.empty() ? "/" : ", /") + cmd;
-            Send(c, "CHAT\t*\t" + (list.empty() ? std::string("No commands on this server.") : "Commands: " + list));
+            const std::string text = list.empty() ? std::string("No commands on this server.") : "Commands: " + list;
+            Send(c, "CHAT\t*\t" + text);
+            ChatToGames(c.id, "*", text);
             return;
         }
         Send(c, "CHAT\t*\tUnknown command /" + name + " (type /help).");
+        ChatToGames(c.id, "*", "Unknown command /" + name + " (type /help).");
+    }
+
+    // A chat line a player typed, in the lobby (CHAT) or in the game (the chat resource's
+    // _chat:messageEntered): "/..." is a command, the rest goes to everyone unless a resource cancels it.
+    void PlayerChat(Client& c, const std::string& typed)
+    {
+        const std::string text = Clean(typed, 200);
+        if (text.size() > 1 && text[0] == '/')
+            PlayerCommand(c, text.substr(1));
+        else if (!text.empty() && vimp::script::ChatMessage(c.id, c.name, text))
+        {
+            Log("[chat] " + c.name + ": " + text);
+            BroadcastChat(c.name, text);
+        }
+    }
+
+    // The last string of a JSON array (_chat:messageEntered's message), unescaped; "" when none.
+    std::string LastJsonString(const std::string& json)
+    {
+        std::string last, cur;
+        int depth = 0;
+        for (std::size_t i = 0; i < json.size(); ++i)
+        {
+            const char ch = json[i];
+            if (ch == '[' || ch == '{')
+                ++depth;
+            else if (ch == ']' || ch == '}')
+                --depth;
+            else if (ch == '"')
+            {
+                cur.clear();
+                for (++i; i < json.size() && json[i] != '"'; ++i)
+                {
+                    if (json[i] != '\\' || i + 1 >= json.size())
+                    {
+                        cur += json[i];
+                        continue;
+                    }
+                    const char e = json[++i];
+                    if (e == 'n' || e == 'r' || e == 't') cur += ' ';
+                    else if (e == 'u' && i + 4 < json.size())
+                    {
+                        const unsigned v = static_cast<unsigned>(std::strtoul(json.substr(i + 1, 4).c_str(), nullptr, 16));
+                        i += 4;
+                        if (v < 0x80) cur += static_cast<char>(v);
+                        else if (v < 0x800) { cur += static_cast<char>(0xC0 | (v >> 6)); cur += static_cast<char>(0x80 | (v & 0x3F)); }
+                        else { cur += static_cast<char>(0xE0 | (v >> 12)); cur += static_cast<char>(0x80 | ((v >> 6) & 0x3F)); cur += static_cast<char>(0x80 | (v & 0x3F)); }
+                    }
+                    else cur += e;
+                }
+                if (depth == 1)
+                    last = cur;
+            }
+        }
+        return last;
     }
 
     // The server's console (and ExecuteCommand from a resource): its own commands, then the resources'.
-    // --- Test bots (console "bot"): fake players walking in a circle beside a player in game, so one
-    // person can check that the others are drawn and move. They exist only as POS lines to the games.
-    struct Bot { int id; std::string name; double cx, cy, cz, angle; };
+    // --- Test bots (console "bot"): fake players beside a player in game, so one person can check that the
+    // others are drawn and move. They exist only as POS lines to the games, in the same full form a real game
+    // sends (its clock, velocity, flags: the smooth path), 20 a second.
+    //   bot [name]          walks a 6 m circle          bot run [name]     runs a 12 m circle
+    //   bot drive [name]    drives a 25 m circle in the vehicle model the player last drove (or any world vehicle)
+    //   bot lag             the next bots' lines come in bursts (as on a bad connection)     bot clear
+    struct Bot { int id; std::string name; double cx, cy, cz, angle, radius, speed; std::string model; bool lag; };
     std::mutex g_botLock;
     std::vector<Bot> g_bots;
+    bool g_botLag = false;
 
     void BotThread()
     {
-        constexpr double kRadius = 4.0, kSpeed = 1.4, kStep = 0.05;
-        for (;;)
+        constexpr double kStep = 0.05, kTwoPi = 2 * 3.14159265358979;
+        for (unsigned tick = 0;; ++tick)
         {
             Sleep(50);
             std::vector<Bot> bots;
             {
                 std::lock_guard<std::mutex> l(g_botLock);
                 for (Bot& b : g_bots)
-                    b.angle += kSpeed * kStep / kRadius;
+                    b.angle = std::fmod(b.angle + b.speed * kStep / b.radius, kTwoPi);
                 bots = g_bots;
             }
+            const unsigned long long clock = GetTickCount64();
             for (const Bot& b : bots)
             {
-                const double x = b.cx + kRadius * std::cos(b.angle), y = b.cy + kRadius * std::sin(b.angle);
-                // The game's headings are radians (GET_ENTITY_HEADING; facing -sin h, cos h): walking round, anticlockwise.
-                double heading = std::fmod(b.angle, 2 * 3.14159265358979);
-                if (heading < 0)
-                    heading += 2 * 3.14159265358979;
-                char line[160];
-                sprintf_s(line, "POS\t%d\t%s\t%.3f\t%.3f\t%.3f\t%.2f\t%.3f", b.id, b.name.c_str(), x, y, b.cz, heading, kSpeed);
+                if (b.lag && tick % 6 < 3)
+                    continue;   // half the lines dropped in bursts of 150 ms: the copies must stay smooth anyway
+                const double x = b.cx + b.radius * std::cos(b.angle), y = b.cy + b.radius * std::sin(b.angle);
+                // Going round anticlockwise: velocity (-sin a, cos a) * speed; the game's heading for that
+                // direction (facing -sin h, cos h, radians) is the angle itself.
+                const double vx = -std::sin(b.angle) * b.speed, vy = std::cos(b.angle) * b.speed;
+                const bool driving = !b.model.empty();
+                char line[320];
+                sprintf_s(line, "POS\t%d\t%s\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%s\t200\t0\t%llu\t%.3f\t%.3f\t0.000\t0.00\t0.00\t0.00\t%d", b.id, b.name.c_str(), x, y,
+                          b.cz, b.angle, b.speed, driving ? b.model.c_str() : "0", clock, vx, vy, driving ? 9 : 8);   // 8: height not known, keep to the ground
                 BroadcastGames(line, -1);
             }
         }
     }
 
-    // bot [name]: a test bot beside the first player in game; bot clear: they all go.
-    void BotCommand(const std::string& arg)
+    void BotCommand(const std::string& raw)
     {
         static std::once_flag started;
-        if (arg == "clear" || arg == "remove")
+        std::string arg = Trim(raw), mode = "walk";
+        const std::string first = arg.substr(0, arg.find(' '));
+        if (first == "clear" || first == "remove")
         {
             std::vector<Bot> gone;
             {
@@ -1412,7 +1809,19 @@ namespace
             Log(std::to_string(gone.size()) + " test bot(s) removed");
             return;
         }
-        std::string pos, nearName;
+        if (first == "lag")
+        {
+            g_botLag = !g_botLag;
+            Log(std::string("bot lag ") + (g_botLag ? "on: the next bots send in bursts" : "off"));
+            return;
+        }
+        if (first == "walk" || first == "run" || first == "drive")
+        {
+            mode = first;
+            arg = arg.size() > first.size() ? Trim(arg.substr(first.size())) : std::string();
+        }
+        std::string pos, nearName, model;
+        int nearId = 0;
         {
             std::lock_guard<std::mutex> l(g_lock);
             for (auto& c : g_clients)
@@ -1420,8 +1829,15 @@ namespace
                 {
                     pos = c->lastPos;
                     nearName = c->name;
+                    nearId = c->id;
                     break;
                 }
+            // The vehicle to drive: the one this player made or drove last, else any world vehicle.
+            for (auto it = g_worldVehicles.rbegin(); it != g_worldVehicles.rend() && model.empty(); ++it)
+                if (it->owner == nearId)
+                    model = it->model;
+            if (model.empty() && !g_worldVehicles.empty())
+                model = g_worldVehicles.back().model;
         }
         float x = 0, y = 0, z = 0;
         if (pos.empty() || sscanf_s(pos.c_str(), "%f\t%f\t%f", &x, &y, &z) != 3)
@@ -1429,8 +1845,20 @@ namespace
             Log("bot: nobody is in the game yet (press Play in VI-MP first)");
             return;
         }
+        if (mode == "drive" && model.empty())
+        {
+            Log("bot drive: no vehicle known yet: make one (F1 > Vehicles, or /car) or drive one, then try again");
+            return;
+        }
+        const double radius = mode == "drive" ? 25.0 : mode == "run" ? 12.0 : 6.0;
+        const double speed = mode == "drive" ? 12.0 : mode == "run" ? 5.5 : 1.4;
         std::call_once(started, [] { std::thread(BotThread).detach(); });
-        Bot b{ ++g_nextId, Clean(arg.empty() ? "Bot" : arg, 24), x + 6.0, y, z, 0.0 };
+        // The circle's centre beside the player: the bot starts at the player's side, never on them.
+        // Each bot starts a little further round its circle: two drive bots no longer share the same place.
+        static int botCount = 0;
+        const double start = 3.14159265358979 + 1.1 * (botCount++ % 5);
+        Bot b{ ++g_nextId, Clean(arg.empty() ? "Bot" : arg, 24), x + radius + 3.0, y, z, start, radius, speed,
+               mode == "drive" ? model : std::string(), g_botLag };
         if (b.name.empty())
             b.name = "Bot";
         {
@@ -1438,7 +1866,9 @@ namespace
             b.name += " " + std::to_string(g_bots.size() + 1);
             g_bots.push_back(b);
         }
-        Log("test bot \"" + b.name + "\" (id " + std::to_string(b.id) + ") walks in a circle beside " + nearName + "; \"bot clear\" removes the bots");
+        Log("test bot \"" + b.name + "\" (id " + std::to_string(b.id) + ") " + (mode == "drive" ? "drives" : mode == "run" ? "runs" : "walks") +
+            " a " + std::to_string(static_cast<int>(radius)) + " m circle beside " + nearName + (b.lag ? " (lag)" : "") +
+            "; \"bot clear\" removes the bots");
     }
 
     void ConsoleCommand(const std::string& raw)
@@ -1451,7 +1881,7 @@ namespace
         const std::string arg = line.size() > cmd.size() ? Trim(line.substr(cmd.size())) : std::string();
         if (cmd == "help")
         {
-            Log("console: help, status, say <text>, kick <id> [reason], ban <id | discord id> [reason], unban <discord id | ip>, bans, bot [name] | bot clear (test players), start | stop | restart | ensure <resource>, resources, refresh, quit");
+            Log("console: help, status, say <text>, kick <id> [reason], ban <id | discord id> [reason], unban <discord id | ip>, bans, bot [walk|run|drive] [name] | bot lag | bot clear (test players), start | stop | restart | ensure <resource>, resources, refresh, quit");
             std::string list;
             for (const std::string& c : vimp::script::Commands())
                 list += (list.empty() ? "" : ", ") + c;
@@ -1529,7 +1959,7 @@ namespace
         else if (cmd == "bot" || cmd == "bots")
             BotCommand(arg);
         else if (cmd == "say" && !arg.empty())
-            Broadcast("CHAT\tConsole\t" + Clean(arg, 200));
+            BroadcastChat("Console", Clean(arg, 200));
         else if (cmd == "kick" && !arg.empty())
         {
             // kick <player id | name> [reason]
@@ -1586,7 +2016,7 @@ namespace
             if (n <= 0)
                 break;
             buffer.append(chunk, n);
-            if (buffer.size() > 16 * 1024)
+            if (buffer.size() > 128 * 1024)   // a client script's event can carry up to 64 KB (SEVENT)
                 break;   // a line that never ends
             for (auto nl = buffer.find('\n'); nl != std::string::npos; nl = buffer.find('\n'))
             {
@@ -1633,17 +2063,107 @@ namespace
                     RelayPos(*c, arg);
                     continue;
                 }
+                if (cmd == "DMG" && c->game)
+                {
+                    // The damage of the car this player drives: 12 hex digits (doors, tyres, windows, health).
+                    if (arg.size() == 12 && arg.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos)
+                    {
+                        {
+                            std::lock_guard<std::mutex> l(g_lock);
+                            c->damage = arg;
+                        }
+                        BroadcastGames("DMG\t" + std::to_string(c->id) + "\t" + arg, c->id);
+                    }
+                    continue;
+                }
+                if (cmd == "LOOK" && c->game)
+                {
+                    // The car this player drives: preset<TAB>items, hex. Kept for games that join later, passed on.
+                    const bool ok = !arg.empty() && arg.size() <= 2048 &&
+                                    arg.find_first_not_of("0123456789abcdefABCDEF,\t") == std::string::npos;
+                    if (ok)
+                    {
+                        {
+                            std::lock_guard<std::mutex> l(g_lock);
+                            c->look = arg;
+                        }
+                        BroadcastGames("LOOK\t" + std::to_string(c->id) + "\t" + arg, c->id);
+                    }
+                    continue;
+                }
+                if (cmd == "CHAR" && c->game)
+                {
+                    SetCharacter(*c, arg);
+                    continue;
+                }
+                if (cmd == "OUTFIT" && c->game)
+                {
+                    // The player's clothes: "hash:variant,..." in hex, at most 96 items. Kept for games that join
+                    // later and passed on to the others.
+                    const bool ok = !arg.empty() && arg.size() <= 2048 &&
+                                    arg.find_first_not_of("0123456789abcdefABCDEF:,") == std::string::npos;
+                    if (ok)
+                    {
+                        {
+                            std::lock_guard<std::mutex> l(g_lock);
+                            c->outfit = arg;
+                        }
+                        BroadcastGames("OUTFIT\t" + std::to_string(c->id) + "\t" + arg, c->id);
+                    }
+                    continue;
+                }
                 if (cmd == "VEH" && c->game)
                 {
                     RelayVehicle(*c, arg);
                     continue;
                 }
-                // HIT <victim id> <damage>: this game hurt the victim's copy; the victim's game takes it
-                // (HURT <attacker id> <damage>). Damage capped, a hundred hits a second at most.
+                if (cmd == "VEHCLEAR" && c->game)
+                {
+                    ClearVehicles(*c, arg);
+                    continue;
+                }
+                // SEVENT <name> <json array>: a client script's TriggerServerEvent (run only if a resource
+                // registered it with RegisterNetEvent). Two hundred a second at most.
+                if (cmd == "SEVENT" && c->game)
+                {
+                    const ULONGLONG nowMs = GetTickCount64();
+                    if (nowMs - c->eventWindow > 1000)
+                    {
+                        c->eventWindow = nowMs;
+                        c->events = 0;
+                    }
+                    const auto tab2 = arg.find('\t');
+                    if (++c->events <= 200 && arg.size() <= 64 * 1024)
+                    {
+                        const std::string name = arg.substr(0, tab2);
+                        const std::string json = tab2 == std::string::npos ? std::string("[]") : arg.substr(tab2 + 1);
+                        // The chat resource's line typed in the game: the same as the lobby's CHAT.
+                        if (name == "_chat:messageEntered")
+                        {
+                            if (const auto lobby = FindPlayer(c->id); lobby && lobby->joined && c->events <= 10)
+                                PlayerChat(*lobby, LastJsonString(json));
+                            continue;
+                        }
+                        if (!vimp::script::NetEvent(c->id, name, json) && c->events == 1)
+                            Log(c->name + ": event " + name + " from the game is not registered by any resource (RegisterNetEvent)");
+                    }
+                    continue;
+                }
+                // HIT <victim id> <damage> [<weapon spec hash>]: this game hurt the victim's copy; the
+                // resources may change the damage (VI-MPWeapons: per weapon) or cancel it; the victim's
+                // game takes it (HURT <attacker id> <damage>). Capped, a hundred hits a second at most.
                 if (cmd == "HIT" && c->game)
                 {
                     int victim = 0, damage = 0;
-                    if (sscanf_s(arg.c_str(), "%d\t%d", &victim, &damage) == 2 && victim != c->id && damage > 0)
+                    unsigned weapon = 0;
+                    const int got = sscanf_s(arg.c_str(), "%d\t%d\t%u", &victim, &damage, &weapon);
+                    // A player hurt by the world (fall, crash, fire, water): sent as a hit on themselves with no
+                    // weapon. It goes to the resources as a hit from player 0, then back to that player.
+                    const bool world = got >= 2 && victim == c->id && (got < 3 || weapon == 0);
+                    const int attacker = world ? 0 : c->id;
+                    if (got >= 2 && (victim != c->id || world) && damage > 0)
+                        damage = vimp::script::PlayerHit(attacker, victim, got >= 3 ? weapon : 0u, damage);
+                    if (got >= 2 && (victim != c->id || world) && damage > 0)
                     {
                         const ULONGLONG now = GetTickCount64();
                         if (now - c->hitWindow > 1000)
@@ -1657,7 +2177,7 @@ namespace
                             }
                             for (auto& v : all)
                                 if (v->game && v->id == victim)
-                                    Send(*v, "HURT\t" + std::to_string(c->id) + "\t" + std::to_string(damage > 500 ? 500 : damage));
+                                    Send(*v, "HURT\t" + std::to_string(attacker) + "\t" + std::to_string(damage > 500 ? 500 : damage));
                         }
                     }
                     continue;
@@ -1665,9 +2185,8 @@ namespace
                 if (cmd == "ADMIN" && c->game)
                 {
                     // The game's admin menu: kick / ban <id> [reason], for this server's staff only.
-                    const auto staff = [&](const std::vector<std::string>& ids) { return !c->discordId.empty() && std::find(ids.begin(), ids.end(), c->discordId) != ids.end(); };
                     const std::string what = arg.substr(0, arg.find('\t')), rest = arg.find('\t') == std::string::npos ? std::string() : Trim(arg.substr(arg.find('\t') + 1));
-                    if (!staff(g_cfg.admins) && !staff(g_cfg.moderators))
+                    if (!IsListed(*c, g_cfg.admins) && !IsListed(*c, g_cfg.moderators))
                         Send(*c, "ADMINMSG\tNot staff on this server.");
                     else if (what == "bans")
                     {
@@ -1753,7 +2272,7 @@ namespace
                             goto done;
                         Joined(*c);
                         Log(c->name + " joined from " + c->address);
-                        Broadcast("CHAT\t*\t" + c->name + " joined.");
+                        BroadcastChat("*", c->name + " joined.");
                         SendPlayers();
                         vimp::script::PlayerJoining(c->id);
                     }
@@ -1792,21 +2311,12 @@ namespace
                         goto done;
                     Joined(*c);
                     Log(c->name + " joined from " + c->address + " (Discord " + c->discordName + ", " + c->discordId + ")");
-                    Broadcast("CHAT\t*\t" + c->name + " joined.");
+                    BroadcastChat("*", c->name + " joined.");
                     SendPlayers();
                     vimp::script::PlayerJoining(c->id);
                 }
                 else if (cmd == "CHAT" && c->joined)
-                {
-                    const std::string text = Clean(arg, 200);
-                    if (text.size() > 1 && text[0] == '/')
-                        PlayerCommand(*c, text.substr(1));
-                    else if (!text.empty() && vimp::script::ChatMessage(c->id, c->name, text))
-                    {
-                        Log("[chat] " + c->name + ": " + text);
-                        Broadcast("CHAT\t" + c->name + "\t" + text);
-                    }
-                }
+                    PlayerChat(*c, arg);
                 else if (cmd == "PING")
                     Send(*c, "PONG");
                 else if (cmd == "ASSET" && c->joined && (arg == "image" || arg == "music"))
@@ -1840,6 +2350,10 @@ namespace
             }
             if (!replaced)
             {
+                {
+                    std::lock_guard<std::mutex> l(g_lock);
+                    ReleaseDriving(*c);   // their vehicle stays where they left it
+                }
                 Log(c->name + ": game disconnected");
                 BroadcastGames("GONE\t" + std::to_string(c->id), c->id);
             }
@@ -1847,7 +2361,7 @@ namespace
         if (was)
         {
             Log(c->name + " left" + (c->dropReason.empty() ? "" : " (" + c->dropReason + ")"));
-            Broadcast("CHAT\t*\t" + c->name + " left.");
+            BroadcastChat("*", c->name + " left.");
             SendPlayers();
         }
     }
@@ -1893,6 +2407,14 @@ int main(int argc, char** argv)
         {
             vimp::script::Tick();
             Sleep(50);
+        }
+    }).detach();
+    TimeLine();   // the clock starts with the server
+    std::thread([] {
+        for (;;)
+        {
+            Sleep(5000);
+            BroadcastGames(TimeLine(), -1);
         }
     }).detach();
     // Console commands (only when someone can type: not when VI-MP hosts the server hidden).
