@@ -620,6 +620,20 @@
             delete copy;
     }
 
+    // The events the launcher posts to itself about a connection (failed, closed, where it
+    // connected, the Discord sign-in). Only this file sends them: a server's line with one of
+    // these names is dropped in the reader.
+    bool IsLauncherEvent(const std::string& line)
+    {
+        static const char* const kNames[] = { "FAILED", "SERVERADDR", "CLOSED", "DISCORDTOKEN", "DISCORDOK", "DISCORDBAD", "DISCORDFAIL" };
+        const std::size_t tab = line.find('\t');
+        const std::string name = line.substr(0, tab == std::string::npos ? line.size() : tab);
+        for (const char* const n : kNames)
+            if (name == n)
+                return true;
+        return false;
+    }
+
     // --- A server's password: asked in a small window of its own (the text hidden), then joined with it.
     struct PasswordAsk { std::wstring server, answer; bool ok = false; };
 
@@ -766,7 +780,8 @@
                     buffer.erase(0, nl + 1);
                     if (!line.empty() && line.back() == '\r')
                         line.pop_back();
-                    PostLine(line);
+                    if (!IsLauncherEvent(line))   // never one of the launcher's own events from a server
+                        PostLine(line);
                 }
             }
             closesocket(s);
@@ -1154,10 +1169,35 @@
         }, job, 0, nullptr);
     }
 
+    // The sign-in's own mark: a new one for every browser login, sent with the request and asked
+    // for on the answer, so that only the page Discord sent back can hand us a token.
+    std::string g_discordState;
+
+    std::string NewDiscordState()
+    {
+        HCRYPTPROV prov = 0;
+        unsigned char bytes[16] = {};
+        if (!CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT))
+            return {};
+        const BOOL ok = CryptGenRandom(prov, static_cast<DWORD>(sizeof(bytes)), bytes);
+        CryptReleaseContext(prov, 0);
+        if (!ok)
+            return {};
+        static const char* const kHex = "0123456789abcdef";
+        std::string out;
+        out.reserve(sizeof(bytes) * 2);
+        for (unsigned char b : bytes)
+        {
+            out += kHex[b >> 4];
+            out += kHex[b & 15];
+        }
+        return out;
+    }
+
     std::wstring DiscordAuthUrl()
     {
         return L"https://discord.com/oauth2/authorize?client_id=" + Widen(kDiscordClientId) +
-               L"&response_type=token&scope=identify&redirect_uri=http%3A%2F%2F127.0.0.1%3A53134%2Fcallback";
+               L"&response_type=token&scope=identify&redirect_uri=http%3A%2F%2F127.0.0.1%3A53134%2Fcallback&state=" + Widen(g_discordState);
     }
 
     // Discord's page in the browser; the token comes back to 127.0.0.1:53134 (its fragment, which
@@ -1174,6 +1214,13 @@
             if (listener != INVALID_SOCKET)
                 closesocket(listener);
             PostLine("DISCORDFAIL\tport");
+            return;
+        }
+        g_discordState = NewDiscordState();
+        if (g_discordState.empty())
+        {
+            closesocket(listener);   // no mark: no sign-in (never one without it)
+            PostLine("DISCORDFAIL\tnet");
             return;
         }
         const std::wstring url = DiscordAuthUrl();
@@ -1230,8 +1277,8 @@
                            "<!doctype html><meta charset=utf-8><title>VI-MP</title><body style='background:#120a1e;color:#fff;font-family:Segoe UI'>"
                            "<script>var q=location.hash.length>1?location.hash.substring(1):location.search.substring(1);location.replace('/token?'+q);</script>"
                            "VI-MP...</body>");
-                else if (path == "/token")
-                {
+                else if (path == "/token" && !g_discordState.empty() && param(query, "state") == g_discordState)
+                {   // only the answer to the sign-in we started
                     token = param(query, "access_token");
                     error = token.empty() ? (param(query, "error").empty() ? std::string("cancel") : param(query, "error")) : std::string();
                     answer(c, "text/html",
