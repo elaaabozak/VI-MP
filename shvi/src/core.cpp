@@ -35,6 +35,8 @@ struct NativeRec {
     volatile LONG armed, rounds, lastRound, samples;
     DWORD tid; u64 caller;
     int32_t argc[2]; u64 a[2][6]; u64 r[2][4]; LONG haveRet[2];
+    u8* volatile hookRelay;   // shviBlockNative: the relay its entry jumps to (never armed by the survey then)
+    volatile LONG blocked;    // 1: calls from the game's own scripts return 0 without running it
 };
 
 // ---------------------------------------------------------------------------------------------- state
@@ -311,6 +313,7 @@ static LONG CALLBACK Veh(EXCEPTION_POINTERS* ep)
     if (!r) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT* c = ep->ContextRecord;
     if (r == g_tickRec && g_tickRelay) { c->Rip = (u64)g_tickRelay; return EXCEPTION_CONTINUE_EXECUTION; }   // detour being (un)installed
+    if (r->hookRelay) { c->Rip = (u64)r->hookRelay; return EXCEPTION_CONTINUE_EXECUTION; }                   // block hook being installed
     if (InterlockedExchange(&r->armed, 0)) {
         PokeByte(a, r->orig);
         LONG round = g_round;
@@ -381,7 +384,7 @@ static void ArmAll()
     int n = 0, failed = 0;
     NativeRec* tick = g_tickRec;
     for (auto& r : g_nat) {
-        if (!r.padded || &r == tick) continue;                             // only starts we are certain about
+        if (!r.padded || &r == tick || r.hookRelay) continue;             // only starts we are certain about
         if (InterlockedExchange(&r.armed, 1)) continue;                    // still armed from the last round
         if (PokeByte(r.addr, 0xCC)) ++n; else { r.armed = 0; ++failed; }
     }
@@ -390,7 +393,7 @@ static void ArmAll()
 
 static void DisarmAll()
 {
-    for (auto& r : g_nat) if (InterlockedExchange(&r.armed, 0)) PokeByte(r.addr, r.orig);
+    for (auto& r : g_nat) if (!r.hookRelay && InterlockedExchange(&r.armed, 0)) PokeByte(r.addr, r.orig);
 }
 
 static void DumpTrace(int rounds)
@@ -500,13 +503,14 @@ static bool InstallTick(NativeRec* r, DWORD tid)
 {
     if (r->prologue < 5) return false;
     // whole prologue instructions covering at least 5 bytes
-    size_t n = 0; while (n < 5) { size_t l = ShviPrologueInsn(r->addr + n); if (!l) return false; n += l; }
+    u8 code[16]; memcpy(code, r->addr, sizeof code); code[0] = r->orig;   // the survey's int3 may be on the first byte
+    size_t n = 0; while (n < 5) { size_t l = ShviPrologueInsn(code + n); if (!l || n + l > sizeof code) return false; n += l; }
     u8* relay = RelayAlloc(64); if (!relay) return false;
     u8* p = relay;
     static const u8 pre[] = { 0x51, 0x48, 0x83, 0xEC, 0x20, 0xFF, 0x15, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x20, 0x59 };
     memcpy(p, pre, sizeof pre);                              // push rcx; sub rsp,20h; call [rip+X]; add rsp,20h; pop rcx
     p += sizeof pre;
-    memcpy(p, r->addr, n); p += n;                           // the displaced prologue
+    memcpy(p, r->addr, n); p[0] = r->orig; p += n;           // the displaced prologue (its first byte may be the survey's int3)
     *p++ = 0xFF; *p++ = 0x25; *(int32_t*)p = 0; p += 4;      // jmp [rip+0]
     *(u64*)p = (u64)(r->addr + n); p += 8;
     u64 fn = (u64)&OnTick; memcpy(p, &fn, 8);
@@ -700,6 +704,7 @@ EXPORT void scriptWait(DWORD time)
 }
 
 alignas(32) static thread_local u64 t_args[32]; alignas(32) static thread_local u64 t_ret[8]; static thread_local int t_argc; static thread_local u64 t_hash;
+static thread_local int t_modCall;   // a mod's nativeCall is running on this thread (never blocked)
 
 EXPORT void nativeInit(UINT64 hash) { t_hash = hash; t_argc = 0; }
 EXPORT void nativePush64(UINT64 val) { if (t_argc < 32) t_args[t_argc++] = val; }
@@ -715,7 +720,9 @@ EXPORT PUINT64 nativeCall()
     if (!g_ready || it == g_byHash.end()) { Log("nativeCall: unknown native %016llX", t_hash); return t_ret; }
     NativeCtx ctx; memset(&ctx, 0, sizeof ctx);
     ctx.args = t_args; ctx.ret = t_ret; ctx.argc = t_argc;
+    ++t_modCall;
     if (!CallGuarded((NativeHandler)it->second->addr, &ctx)) Log("nativeCall: native %016llX raised an exception (argc %d)", t_hash, t_argc);
+    --t_modCall;
     return t_ret;
 }
 EXPORT UINT64* getGlobalPtr(int) { return nullptr; }             // script globals are not located yet
@@ -794,6 +801,96 @@ EXPORT void shviMark(int number)
 EXPORT const char* shviVersion() { return SHVI_VERSION; }
 // Two-letter code of the language the user picked (language= in ScriptHookVI.ini; auto = Windows display language).
 EXPORT const char* shviLanguage() { return ResolveLanguage(); }   // settings are read before any mod is loaded
+
+// ---------------------------------------------------------------------------------------------- native block
+// shviBlockNative: a native the game's own scripts may no longer use (VI-MP: the story's map icons online).
+// Its entry jumps to a relay that asks OnBlockCheck first: blocked and not called by a mod, the native
+// returns at once with 0 in its result; otherwise the displaced prologue runs and the native goes on as usual.
+// The hook stays once made (unblocking only flips the flag); the survey never arms that native again.
+static volatile LONG g_blockedCalls;
+static u64 OnBlockCheck(NativeCtx* ctx, NativeRec* r)
+{
+    if (!r->blocked || t_modCall) return 0;
+    __try { if (ctx && (u64)ctx->ret >= 0x10000) { ctx->ret[0] = 0; ctx->ret[1] = 0; } } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    InterlockedIncrement(&g_blockedCalls);
+    return 1;
+}
+
+// 0 when hooked; else why not (logged): 1 the tick's native, 2 prologue too short, 3 start not certain (no int3
+// padding before it), 4 an instruction not known in the first 5 bytes, 5 no relay memory, 6 code not writable.
+// The game's code is made writable once by the survey (ArmAll): written directly then, like its int3s; else
+// through VirtualProtect.
+static bool PokeCodeDirect(u8* at, const u8* bytes, size_t n) { __try { memcpy(at, bytes, n); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+static bool PatchCode(u8* at, const void* bytes, size_t n)
+{
+    if (!PokeCodeDirect(at, (const u8*)bytes, n) && !WriteCode(at, bytes, n)) return false;
+    FlushInstructionCache(GetCurrentProcess(), at, n);
+    return true;
+}
+
+static int InstallBlock(NativeRec* r)
+{
+    if (r->hookRelay) return 0;
+    if (r == g_tickRec) return 1;
+    if (r->prologue < 5) return 2;
+    if (!r->padded) return 3;
+    // Read with the original first byte: the survey's int3 is on it whenever the native was not called this round
+    // (it made every rarely called native look unhookable).
+    u8 code[16]; memcpy(code, r->addr, sizeof code); code[0] = r->orig;
+    size_t n = 0; while (n < 5) { size_t l = ShviPrologueInsn(code + n); if (!l || n + l > sizeof code) return 4; n += l; }
+    u8* relay = RelayAlloc(96); if (!relay) return 5;
+    u8* p = relay;
+    static const u8 pre[] = { 0x51, 0x52, 0x48, 0x83, 0xEC, 0x28 };          // push rcx; push rdx; sub rsp,28h
+    memcpy(p, pre, sizeof pre); p += sizeof pre;
+    *p++ = 0x48; *p++ = 0xBA; u64 rec = (u64)r; memcpy(p, &rec, 8); p += 8;   // mov rdx, r
+    u8* call = p; *p++ = 0xFF; *p++ = 0x15; p += 4;                          // call [rip+X]
+    static const u8 post[] = { 0x48, 0x83, 0xC4, 0x28, 0x5A, 0x59, 0x84, 0xC0 };   // add rsp,28h; pop rdx; pop rcx; test al,al
+    memcpy(p, post, sizeof post); p += sizeof post;
+    *p++ = 0x75; *p++ = (u8)(n + 14);                                        // jnz skip
+    memcpy(p, code, n); p += n;                                              // the displaced prologue
+    *p++ = 0xFF; *p++ = 0x25; *(int32_t*)p = 0; p += 4;                      // jmp [rip+0]
+    *(u64*)p = (u64)(r->addr + n); p += 8;
+    *p++ = 0xC3;                                                             // skip: ret (nothing pushed yet)
+    while ((u64)p & 7) *p++ = 0xCC;
+    u64 fn = (u64)&OnBlockCheck; memcpy(p, &fn, 8);
+    *(int32_t*)(call + 2) = (int32_t)(p - (call + 6));
+    p += 8;
+    FlushInstructionCache(GetCurrentProcess(), relay, p - relay);
+    r->hookRelay = relay;                                                    // from now on the survey leaves it alone
+    if (InterlockedExchange(&r->armed, 0)) PatchCode(r->addr, &r->orig, 1);
+    // hot patch, as the tick: int3 first (the vectored handler sends callers to the relay), then the tail, then the jmp opcode
+    u8 jmp[5] = { 0xE9 }; *(int32_t*)(jmp + 1) = (int32_t)(relay - (r->addr + 5));
+    static const u8 cc = 0xCC;
+    if (!PatchCode(r->addr, &cc, 1)) { r->hookRelay = nullptr; return 6; }
+    Sleep(30);
+    PatchCode(r->addr + 1, jmp + 1, 4);
+    PatchCode(r->addr, jmp, 1);
+    Log("block hook installed on native %016llX (rva %llx)", r->hash, (u64)(r->addr - g_base));
+    return 0;
+}
+
+// 1: the game's scripts can no longer use it (block) / can again (unblock). 0: unknown native, or its start
+// cannot be hooked safely (it is then left alone).
+EXPORT int shviBlockNative(UINT64 hash, int block)
+{
+    if (!g_ready) return 0;
+    auto it = g_byHash.find(hash);
+    if (it == g_byHash.end()) return 0;
+    NativeRec* r = it->second;
+    if (!block) { InterlockedExchange(&r->blocked, 0); return 1; }
+    if (const int why = InstallBlock(r)) {
+        u8 b[8] = {}; memcpy(b, r->addr, 8);
+        Log("block: native %016llX cannot be hooked (reason %d, prologue %d bytes, padded %d, armed %ld, orig %02x, bytes %02x %02x %02x %02x %02x %02x %02x %02x)",
+            hash, why, (int)r->prologue, (int)r->padded, r->armed, r->orig, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+        return 0;
+    }
+    InterlockedExchange(&r->blocked, 1);
+    return 1;
+}
+// How many calls of the game's scripts the blocks have turned away so far.
+EXPORT long shviBlockedCalls() { return g_blockedCalls; }
+// Where the game's code is mapped (its RVAs count from here); 0 before it is found.
+EXPORT UINT64 shviGameBase() { return g_ready ? (UINT64)g_base : 0; }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
 {

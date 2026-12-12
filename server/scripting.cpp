@@ -23,6 +23,16 @@ extern "C"
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincodec.h>   // LoadResourceImage: pictures decoded here, so the players' games never decode files
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
+#endif
+
 namespace fs = std::filesystem;
 
 namespace vimp::script
@@ -348,6 +358,7 @@ namespace vimp::script
             fs::path dir;
             lua_State* L = nullptr;
             bool stopping = false;
+            std::vector<std::pair<std::string, std::string>> clientFiles;   // client + shared scripts: (file, code)
         };
 
         struct Command
@@ -373,8 +384,10 @@ namespace vimp::script
         std::map<std::string, Command> g_cmds;                     // by lower-case name
         std::vector<Sleeper> g_sleepers;
         std::vector<char> g_cancel;            // one flag per event being dispatched (nested)
+        std::vector<long long> g_hitDamage;    // the damage of each VI-MP:playerHit being dispatched (SetHitDamage)
         std::vector<std::string> g_toStop;     // StopResource from a script: done at the next Tick
         std::map<int, std::string> g_kicks;    // playerConnecting's setKickReason targets, by token
+        std::set<std::string> g_netEvents;     // events a player's game may raise (RegisterNetEvent)
         int g_nextKick = 0;
         const auto g_t0 = std::chrono::steady_clock::now();
 
@@ -589,7 +602,8 @@ namespace vimp::script
 
         int L_RegisterNetEvent(lua_State* L)
         {
-            // Clients cannot raise server events yet; with a function it is also a handler.
+            // Players' games may raise it (TriggerServerEvent); with a function it is also a handler.
+            g_netEvents.insert(luaL_checkstring(L, 1));
             if (lua_isfunction(L, 2))
                 return L_AddEventHandler(L);
             return 0;
@@ -606,6 +620,15 @@ namespace vimp::script
         {
             if (!g_cancel.empty())
                 g_cancel.back() = 1;
+            return 0;
+        }
+
+        // SetHitDamage(n): in a 'VI-MP:playerHit' handler, the damage this hit does (0: none).
+        int L_SetHitDamage(lua_State* L)
+        {
+            const lua_Number n = luaL_checknumber(L, 1);
+            if (!g_hitDamage.empty())
+                g_hitDamage.back() = n <= 0 ? 0 : n >= 100000 ? 100000 : static_cast<long long>(n + 0.5);
             return 0;
         }
 
@@ -927,6 +950,95 @@ namespace vimp::script
             return 1;
         }
 
+        std::string Base64(const unsigned char* p, size_t n)
+        {
+            static const char* const k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string out;
+            out.reserve((n + 2) / 3 * 4);
+            for (size_t i = 0; i < n; i += 3)
+            {
+                const unsigned v = (p[i] << 16) | ((i + 1 < n ? p[i + 1] : 0) << 8) | (i + 2 < n ? p[i + 2] : 0);
+                out += k[(v >> 18) & 63];
+                out += k[(v >> 12) & 63];
+                out += i + 1 < n ? k[(v >> 6) & 63] : '=';
+                out += i + 2 < n ? k[v & 63] : '=';
+            }
+            return out;
+        }
+
+        // LoadResourceImage(resource, file[, maxHeight]) -> pixels (base64 of premultiplied BGRA), width, height:
+        // a .png / .jpg of the resource, made at most maxHeight (default 128, up to 1024) pixels high and 1024 wide, for the
+        // games' SetOverlayImage. nil and why when it cannot be read.
+        int L_LoadResourceImage(lua_State* L)
+        {
+            fs::path p;
+            if (!ResourceFile(luaL_checkstring(L, 1), luaL_checkstring(L, 2), p))
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, "no such file in the resource");
+                return 2;
+            }
+            const UINT maxH = static_cast<UINT>(std::max<lua_Integer>(8, std::min<lua_Integer>(1024, luaL_optinteger(L, 3, 128))));
+#ifdef _WIN32
+            const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            std::string error = "the picture could not be read (a .png or .jpg?)";
+            std::vector<unsigned char> px;
+            UINT w = 0, h = 0;
+            IWICImagingFactory* f = nullptr;
+            IWICBitmapDecoder* dec = nullptr;
+            IWICBitmapFrameDecode* frame = nullptr;
+            IWICBitmapScaler* scaler = nullptr;
+            IWICFormatConverter* conv = nullptr;
+            if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) &&
+                SUCCEEDED(f->CreateDecoderFromFilename(p.wstring().c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
+                SUCCEEDED(dec->GetFrame(0, &frame)) && SUCCEEDED(frame->GetSize(&w, &h)) && w && h)
+            {
+                IWICBitmapSource* src = frame;
+                if (h > maxH || w > 1024)   // the games take 1024 x 1024 at most
+                {
+                    const double k = std::min(static_cast<double>(maxH) / h, 1024.0 / w);
+                    const UINT nw = std::max<UINT>(1, static_cast<UINT>(w * k)), nh = std::max<UINT>(1, static_cast<UINT>(h * k));
+                    if (SUCCEEDED(f->CreateBitmapScaler(&scaler)) && SUCCEEDED(scaler->Initialize(frame, nw, nh, WICBitmapInterpolationModeFant)))
+                    {
+                        src = scaler;
+                        w = nw;
+                        h = nh;
+                    }
+                }
+                if (w <= 1024 && SUCCEEDED(f->CreateFormatConverter(&conv)) &&
+                    SUCCEEDED(conv->Initialize(src, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+                {
+                    px.resize(static_cast<size_t>(w) * h * 4);
+                    if (FAILED(conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(px.size()), px.data())))
+                        px.clear();
+                }
+                else if (w > 1024)
+                    error = "the picture is too wide";
+            }
+            for (IUnknown* u : std::initializer_list<IUnknown*>{ conv, scaler, frame, dec, f })
+                if (u)
+                    u->Release();
+            if (SUCCEEDED(init))
+                CoUninitialize();
+            if (px.empty())
+            {
+                lua_pushnil(L);
+                lua_pushstring(L, error.c_str());
+                return 2;
+            }
+            const std::string b64 = Base64(px.data(), px.size());
+            lua_pushlstring(L, b64.data(), b64.size());
+            lua_pushinteger(L, w);
+            lua_pushinteger(L, h);
+            return 3;
+#else
+            (void)maxH;
+            lua_pushnil(L);
+            lua_pushstring(L, "pictures are read on Windows only");
+            return 2;
+#endif
+        }
+
         int L_SaveResourceFile(lua_State* L)
         {
             fs::path p;
@@ -1026,6 +1138,7 @@ namespace vimp::script
                 { "TriggerEvent", L_TriggerEvent },
                 { "CancelEvent", L_CancelEvent },
                 { "WasEventCanceled", L_WasEventCanceled },
+                { "SetHitDamage", L_SetHitDamage },
                 { "TriggerClientEvent", L_TriggerClientEvent },
                 { "TriggerLatentClientEvent", L_TriggerClientEvent },
                 { "RegisterCommand", L_RegisterCommand },
@@ -1052,6 +1165,7 @@ namespace vimp::script
                 { "GetResourcePath", L_GetResourcePath },
                 { "GetResourceState", L_GetResourceState },
                 { "LoadResourceFile", L_LoadResourceFile },
+                { "LoadResourceImage", L_LoadResourceImage },
                 { "SaveResourceFile", L_SaveResourceFile },
                 { "StartResource", L_StartResource },
                 { "StopResource", L_StopResource },
@@ -1223,6 +1337,8 @@ namespace vimp::script
                 return;
             Dispatch("onResourceStop", { Value::Of(name) }, 0);
             Dispatch("onServerResourceStop", { Value::Of(name) }, 0);
+            if (!it->second->clientFiles.empty() && g_host)
+                g_host->ClientResource(name, false);
             it->second->stopping = true;
             Close(it->second.get());
             g_res.erase(name);
@@ -1342,8 +1458,25 @@ namespace vimp::script
                 Run(res, L, {}, 0);   // the file's code runs as a thread (it may Wait)
                 ++loaded;
             }
+        // Its client scripts (shared ones first), sent to the players' games.
+        std::vector<std::string> clientEntries = m.lists["shared_script"];
+        for (const std::string& f : m.lists["client_script"])
+            clientEntries.push_back(f);
+        if (!m.lists["client_script"].empty())
+            for (const std::string& entry : clientEntries)
+                for (const fs::path& p : Expand(dir, entry))
+                {
+                    std::string code;
+                    if (ReadFile(p, code))
+                        res->clientFiles.emplace_back(Utf8(p.lexically_relative(dir).generic_u8string()), code);
+                    else
+                        Log("[" + name + "] cannot read client script " + Utf8(p.lexically_relative(dir)));
+                }
         Log("started resource " + name + " (" + std::to_string(loaded) + " script" + (loaded == 1 ? "" : "s") +
-            (failed ? ", " + std::to_string(failed) + " not loaded" : "") + ")");
+            (failed ? ", " + std::to_string(failed) + " not loaded" : "") +
+            (res->clientFiles.empty() ? "" : ", " + std::to_string(res->clientFiles.size()) + " for the game") + ")");
+        if (!res->clientFiles.empty())
+            g_host->ClientResource(name, true);
         Dispatch("onResourceStart", { Value::Of(name) }, 0);
         Dispatch("onServerResourceStart", { Value::Of(name) }, 0);
         return true;
@@ -1363,6 +1496,40 @@ namespace vimp::script
         std::lock_guard<std::recursive_mutex> l(g_mx);
         Stop(name);
         return Start(name);
+    }
+
+    std::vector<ClientFile> ClientFiles(const std::string& name)
+    {
+        std::lock_guard<std::recursive_mutex> l(g_mx);
+        std::vector<ClientFile> out;
+        for (auto& [n, r] : g_res)
+            if ((name.empty() || n == name) && !r->stopping)
+                for (const auto& [file, code] : r->clientFiles)
+                    out.push_back({ n, file, code });
+        return out;
+    }
+
+    bool NetEvent(int source, const std::string& name, const std::string& argsJson)
+    {
+        std::lock_guard<std::recursive_mutex> l(g_mx);
+        if (!g_netEvents.count(name))
+            return false;
+        JsonReader r{ argsJson };
+        Value v;
+        std::vector<Value> args;
+        if (r.Read(v) && v.kind == Value::Tab)
+        {
+            long long last = 0;   // nulls are left out of the table: the highest index tells how many
+            for (const auto& kv : v.tab)
+                if (kv.first.kind == Value::Int && kv.first.i > last && kv.first.i <= 64)
+                    last = kv.first.i;
+            args.resize(static_cast<size_t>(last));
+            for (const auto& kv : v.tab)
+                if (kv.first.kind == Value::Int && kv.first.i >= 1 && kv.first.i <= last)
+                    args[static_cast<size_t>(kv.first.i - 1)] = kv.second;
+        }
+        Dispatch(name, args, source);
+        return true;
     }
 
     bool PlayerConnecting(int id, const std::string& name, std::string& kick)
@@ -1396,6 +1563,19 @@ namespace vimp::script
         return Dispatch("chatMessage", { Value::Of(static_cast<long long>(id)), Value::Of(name), Value::Of(text) }, id);
     }
 
+    int PlayerHit(int attacker, int victim, unsigned weapon, int damage)
+    {
+        std::lock_guard<std::recursive_mutex> l(g_mx);
+        char spec[16];
+        snprintf(spec, sizeof spec, "%08X", weapon);
+        g_hitDamage.push_back(damage);
+        const bool ok = Dispatch("VI-MP:playerHit", { Value::Of(static_cast<long long>(victim)), Value::Of(std::string(spec)),
+                                                     Value::Of(static_cast<long long>(damage)) }, attacker);
+        const long long out = g_hitDamage.back();
+        g_hitDamage.pop_back();
+        return ok ? static_cast<int>(out) : 0;
+    }
+
     bool Command(int source, const std::string& line)
     {
         std::lock_guard<std::recursive_mutex> l(g_mx);
@@ -1407,7 +1587,11 @@ namespace vimp::script
             return false;
         if (it->second.restricted && source != 0)
         {
-            g_host->Chat(source, "*", "Access denied for command " + name + ".");
+            const std::string denied = "Access denied for command " + name + ".";
+            g_host->Chat(source, "*", denied);
+            std::string json;
+            ToJson(json, Value::Of(denied));
+            g_host->ClientEvent(source, "chat:addMessage", "[{\"args\":[" + json + "]}]");   // the in-game chat
             return true;
         }
         Value args;

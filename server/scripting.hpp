@@ -14,7 +14,7 @@
 // TriggerClientEvent, CancelEvent, the global "source"), RegisterCommand, players (GetPlayers,
 // GetPlayerName, GetPlayerIdentifiers, GetPlayerEndpoint, GetPlayerPing, DropPlayer), threads
 // (CreateThread, Wait, SetTimeout, Citizen.*), json.encode / json.decode, GetConvar, resource files.
-// The server raises playerConnecting, playerJoining, playerDropped, chatMessage, onResourceStart,
+// The server raises playerConnecting, playerJoining, playerDropped, chatMessage, VI-MP:playerHit, onResourceStart,
 // onResourceStop and onServerResourceStart / onServerResourceStop.
 //
 // The server and its scripts meet only through this header. Part of VI-MP (GPL-3.0-or-later).
@@ -45,7 +45,17 @@ namespace vimp::script
         virtual std::string Convar(const std::string& name, const std::string& fallback) = 0;
         // A console command line run as the console would (ExecuteCommand).
         virtual void Console(const std::string& line) = 0;
+        // A resource with client scripts started (send them to the games: ClientFiles) or stopped.
+        virtual void ClientResource(const std::string& name, bool started) { (void)name; (void)started; }
     };
+
+    // The client_script and shared_script files of a running resource (all running ones when name is
+    // empty), in the order they run, for VI-MP.asi's Lua.
+    struct ClientFile { std::string resource, file, code; };
+    std::vector<ClientFile> ClientFiles(const std::string& name = std::string());
+    // An event a player's game sent (TriggerServerEvent): run only if a resource registered it with
+    // RegisterNetEvent. argsJson is a JSON array. False when no resource registered it.
+    bool NetEvent(int source, const std::string& name, const std::string& argsJson);
 
     void Init(Host* host, const std::filesystem::path& resourcesDir);
     void Shutdown();
@@ -63,6 +73,10 @@ namespace vimp::script
     void PlayerJoining(int id);
     void PlayerDropped(int id, const std::string& reason);
     bool ChatMessage(int id, const std::string& name, const std::string& text);
+    // A player's game hurt another player (HIT): raises 'VI-MP:playerHit' (source = attacker; victim, the
+    // weapon spec hash as "%08X" text, "00000000" if unknown, the game's damage). A handler may call
+    // SetHitDamage(n) or CancelEvent(). Returns the damage to apply: 0 or less, none.
+    int PlayerHit(int attacker, int victim, unsigned weapon, int damage);
 
     // A command line ("roll 20"), from a player (source > 0) or the console (0). True if a resource
     // has that command (a restricted one runs from the console only).

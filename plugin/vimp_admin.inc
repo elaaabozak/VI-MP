@@ -10,8 +10,9 @@
 //       /kick <id> [reason]   /ban <id> [reason]   /help
 //   Esc or F1 again: back to the game.
 //
-// The menu is a small window of ours over the game's (its own thread, GDI); it takes the keyboard
-// while open. What needs the game (teleport, vehicle) is done by the script fiber (AdminTick).
+// The menu is a small window of ours over the game's (its own thread, GDI). It never takes the keyboard
+// (the game keeps it: taking it worked only while the mouse was over the menu): while it is open the keys
+// come from ScriptHookVI's keyboard handler, and the game's controls are turned off (vimp_lua.inc's Tick). What needs the game (teleport, vehicle) is done by the script fiber (AdminTick).
 // A vehicle is asked of the game the way VISE does it (its create request and handler offset for
 // game build 1.0.2.1, MIT, letilav0), only when the build check of SpawnSupported() passed.
 // Part of VI-MP (GPL-3.0-or-later).
@@ -365,6 +366,94 @@ namespace admin
         }
     }
 
+    // The game can be seen: it (or a window of ours) is in front, or what is in front is on another screen (the
+    // mouse on a second monitor must not hide the menus and the overlays).
+    bool GameShown(HWND game)
+    {
+        HWND front = GetForegroundWindow();
+        DWORD pid = 0;
+        GetWindowThreadProcessId(front, &pid);
+        if (pid == GetCurrentProcessId())
+            return true;
+        if (!game || !front || !IsWindow(game) || IsIconic(game))
+            return false;
+        return MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST) != MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST);
+    }
+
+    // A key for the open menu (from the game's keyboard handler, or the window itself).
+    void Key(DWORD wp)
+    {
+        bool console;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            console = g_console;
+        }
+        if (wp == VK_ESCAPE)
+            Close();
+        else if (wp == VK_F1 || wp == VK_F2 || wp == VK_F9)
+            Press(static_cast<DWORD>(wp));   // the same as in the game: open, switch or close
+        else if (console)
+        {
+            if (wp == VK_RETURN)
+            {
+                std::wstring text;
+                {
+                    std::lock_guard<std::mutex> l(g_lock);
+                    text.swap(g_input);
+                }
+                Command(text);
+            }
+            else if (wp == VK_BACK)
+            {
+                std::lock_guard<std::mutex> l(g_lock);
+                if (!g_input.empty())
+                    g_input.pop_back();
+            }
+        }
+        else if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_TAB)
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            g_tab = (g_tab + (wp == VK_LEFT ? 3 : 1)) % 4;
+            g_choice = 0;
+            g_scroll = 0;
+        }
+        else if (wp == VK_UP || wp == VK_DOWN || wp == VK_PRIOR || wp == VK_NEXT)
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            const int n = RowCountLocked();
+            const int step = (wp == VK_PRIOR || wp == VK_NEXT) ? 10 : 1;
+            if (n)
+                g_choice = (wp == VK_UP || wp == VK_PRIOR) ? std::max(0, g_choice - step) : std::min(n - 1, g_choice + step);
+        }
+        else if (wp == VK_RETURN || (wp == 'C' && g_tab == 3))
+        {
+            int choice, tab;
+            {
+                std::lock_guard<std::mutex> l(g_lock);
+                choice = g_choice;
+                tab = g_tab;
+            }
+            Activate(tab, choice);
+        }
+        else if (wp == 'V')
+        {
+            const Car& car = kCars[g_nextCar++ % (sizeof(kCars) / sizeof(kCars[0]))];
+            Vehicle(car.model, car.name);
+        }
+        if (g_window)
+            InvalidateRect(g_window, nullptr, FALSE);
+    }
+
+    // A character typed in the console.
+    void Char(wchar_t wp)
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        if (g_console && wp >= 32 && g_input.size() < 120)
+            g_input += static_cast<wchar_t>(wp);
+        if (g_window)
+            InvalidateRect(g_window, nullptr, FALSE);
+    }
+
     LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         switch (msg)
@@ -376,16 +465,19 @@ namespace admin
             return 1;
         case WM_TIMER:
         {
-            // Only over the game: when another program comes in front (Discord, a browser, the
-            // desktop), the menu hides; it shows again when the game (or the menu) is in front.
+            // Only over the game: when another program comes in front of it (Discord, a browser, the
+            // desktop) on the same screen, the menu hides; it shows again when the game is in front.
             bool open;
             {
                 std::lock_guard<std::mutex> l(g_lock);
                 open = g_open;
             }
-            DWORD front = 0;
-            GetWindowThreadProcessId(GetForegroundWindow(), &front);
-            const bool ours = front == GetCurrentProcessId();
+            HWND game;
+            {
+                std::lock_guard<std::mutex> l(g_lock);
+                game = g_game;
+            }
+            const bool ours = GameShown(game);
             if (open && !ours && IsWindowVisible(hwnd))
                 ShowWindow(hwnd, SW_HIDE);
             else if (open && ours && !IsWindowVisible(hwnd))
@@ -393,9 +485,10 @@ namespace admin
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
-            // It follows the game's window (moved, resized), at the same place over it.
+            // It follows the game's window (moved, resized), at the same place over it, and stays above it.
             if (open && ours && IsWindowVisible(hwnd))
             {
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 RECT gr{};
                 if (g_game && GetWindowRect(g_game, &gr))
                     SetWindowPos(hwnd, nullptr, gr.left + 30, gr.top + 50, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -404,75 +497,11 @@ namespace admin
             return 0;
         }
         case WM_KEYDOWN:
-        {
-            bool console;
-            {
-                std::lock_guard<std::mutex> l(g_lock);
-                console = g_console;
-            }
-            if (wp == VK_ESCAPE)
-                Close();
-            else if (wp == VK_F1 || wp == VK_F2 || wp == VK_F9)
-                Press(static_cast<DWORD>(wp));   // the same as in the game: open, switch or close
-            else if (console)
-            {
-                if (wp == VK_RETURN)
-                {
-                    std::wstring text;
-                    {
-                        std::lock_guard<std::mutex> l(g_lock);
-                        text.swap(g_input);
-                    }
-                    Command(text);
-                }
-                else if (wp == VK_BACK)
-                {
-                    std::lock_guard<std::mutex> l(g_lock);
-                    if (!g_input.empty())
-                        g_input.pop_back();
-                }
-            }
-            else if (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_TAB)
-            {
-                std::lock_guard<std::mutex> l(g_lock);
-                g_tab = (g_tab + (wp == VK_LEFT ? 3 : 1)) % 4;
-                g_choice = 0;
-                g_scroll = 0;
-            }
-            else if (wp == VK_UP || wp == VK_DOWN || wp == VK_PRIOR || wp == VK_NEXT)
-            {
-                std::lock_guard<std::mutex> l(g_lock);
-                const int n = RowCountLocked();
-                const int step = (wp == VK_PRIOR || wp == VK_NEXT) ? 10 : 1;
-                if (n)
-                    g_choice = (wp == VK_UP || wp == VK_PRIOR) ? std::max(0, g_choice - step) : std::min(n - 1, g_choice + step);
-            }
-            else if (wp == VK_RETURN || (wp == 'C' && g_tab == 3))
-            {
-                int choice, tab;
-                {
-                    std::lock_guard<std::mutex> l(g_lock);
-                    choice = g_choice;
-                    tab = g_tab;
-                }
-                Activate(tab, choice);
-            }
-            else if (wp == 'V')
-            {
-                const Car& car = kCars[g_nextCar++ % (sizeof(kCars) / sizeof(kCars[0]))];
-                Vehicle(car.model, car.name);
-            }
-            InvalidateRect(hwnd, nullptr, FALSE);
+            Key(static_cast<DWORD>(wp));
             return 0;
-        }
         case WM_CHAR:
-        {
-            std::lock_guard<std::mutex> l(g_lock);
-            if (g_console && wp >= 32 && g_input.size() < 120)
-                g_input += static_cast<wchar_t>(wp);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            Char(static_cast<wchar_t>(wp));
             return 0;
-        }
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -490,8 +519,7 @@ namespace admin
         }
         if (g_window)
             ShowWindow(g_window, SW_HIDE);
-        if (game)
-            SetForegroundWindow(game);
+        (void)game;
     }
 
     DWORD WINAPI WindowThread(LPVOID)
@@ -502,7 +530,7 @@ namespace admin
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.lpszClassName = L"VI-MP admin";
         RegisterClassW(&wc);
-        HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, wc.lpszClassName, L"VI-MP admin", WS_POPUP, 40, 40, kW, kH, nullptr,
+        HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, wc.lpszClassName, L"VI-MP admin", WS_POPUP, 40, 40, kW, kH, nullptr,
                                     nullptr, wc.hInstance, nullptr);
         SetLayeredWindowAttributes(hwnd, 0, 238, LWA_ALPHA);
         SetTimer(hwnd, 1, 250, nullptr);
@@ -576,12 +604,10 @@ namespace admin
         RECT gr{};
         const SIZE sz = PanelSize(want);
         if (g_game && GetWindowRect(g_game, &gr))
-            SetWindowPos(window, HWND_TOPMOST, gr.left + 30, gr.top + 50, sz.cx, sz.cy, SWP_SHOWWINDOW);
+            SetWindowPos(window, HWND_TOPMOST, gr.left + 30, gr.top + 50, sz.cx, sz.cy, SWP_SHOWWINDOW | SWP_NOACTIVATE);
         else
-            ShowWindow(window, SW_SHOW);
-        // The menu takes the keyboard while open (the game gets it back on Esc, or the same key again).
-        AllowSetForegroundWindow(GetCurrentProcessId());
-        SetForegroundWindow(window);
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+        // The game keeps the keyboard: OnKey hands the keys to the menu while it is open.
         InvalidateRect(window, nullptr, FALSE);
     }
 
@@ -589,9 +615,33 @@ namespace admin
     {
         if (key < 256)
             g_keys[key] = !isUpNow;   // held keys, for fly mode (no polling of the keyboard)
-        if (isUpNow || wasDownBefore || (key != VK_F1 && key != VK_F2 && key != VK_F9))
+        if (isUpNow || wasDownBefore)
             return;
-        Press(key);
+        if (key == VK_F1 || key == VK_F2 || key == VK_F9)
+            return Press(key);
+        bool open, console;
+        {
+            std::lock_guard<std::mutex> l(g_lock);
+            open = g_open;
+            console = g_console;
+        }
+        if (!open)
+            return;
+        // The menu's keys, and in the console the characters they make (keyboard layout, Shift, AltGr).
+        Key(key);
+        if (console && key != VK_RETURN && key != VK_BACK && key != VK_ESCAPE)
+        {
+            BYTE state[256] = {};
+            if (g_keys[VK_SHIFT] || g_keys[VK_LSHIFT] || g_keys[VK_RSHIFT]) state[VK_SHIFT] = 0x80;
+            if (g_keys[VK_CONTROL] || g_keys[VK_LCONTROL] || g_keys[VK_RCONTROL]) state[VK_CONTROL] = 0x80;
+            if (g_keys[VK_MENU] || g_keys[VK_LMENU] || g_keys[VK_RMENU]) state[VK_MENU] = 0x80;
+            if (GetKeyState(VK_CAPITAL) & 1) state[VK_CAPITAL] = 0x01;
+            wchar_t buf[8] = {};
+            HKL layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), nullptr));
+            const int n = ToUnicodeEx(key, MapVirtualKeyExW(key, MAPVK_VK_TO_VSC, layout), state, buf, 8, 4, layout);
+            for (int i = 0; i < n; ++i)
+                Char(buf[i]);
+        }
     }
 
     void Command(const std::wstring& text)
@@ -1093,6 +1143,13 @@ namespace admin
             {
                 const int n = ClearParked(p, 50.0f);
                 Say(std::to_wstring(n) + L" vehicle(s) cleared within 50 m.");
+                {
+                    // For everyone (and for the games that join later): the server forgets them too.
+                    char line[160];
+                    sprintf_s(line, "VEHCLEAR\t%.2f\t%.2f\t%.2f\t50", p.x, p.y, p.z);
+                    std::lock_guard<std::mutex> l(::g_lock);
+                    g_adminOut.push_back(line);
+                }
             }
             else if (o.kind == 2)
             {

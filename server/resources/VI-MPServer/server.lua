@@ -70,4 +70,4 @@ if Config.AnnounceEveryMinutes > 0 then
 end
 
 math.randomseed(os.time())
-print('basic resource started on ' .. GetConvar('sv_hostname', 'VI-MP server'))
+print('VI-MPServer resource started on ' .. GetConvar('sv_hostname', 'VI-MP server'))

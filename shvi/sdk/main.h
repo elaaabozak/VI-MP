@@ -43,6 +43,13 @@ IMPORT const char* shviVersion();
 // Two-letter code of the user's language: "en", "tr", "de", "es" or "ru" (language= in ScriptHookVI.ini;
 // auto = Windows display language, "en" when it is none of these). Use it to pick your mod's texts.
 IMPORT const char* shviLanguage();
+// The game's own scripts may no longer call a native (block = 1): it returns 0 for them at once; mods still
+// can. block = 0 lets them again. Returns 1 when done, 0 when the native is unknown or cannot be hooked.
+IMPORT int shviBlockNative(UINT64 hash, int block);
+// How many calls of the game's scripts were turned away by shviBlockNative.
+IMPORT long shviBlockedCalls();
+// Where the game's code is mapped (its RVAs count from here); 0 before it is found.
+IMPORT UINT64 shviGameBase();
 
 static inline void WAIT(DWORD time) { scriptWait(time); }
 
